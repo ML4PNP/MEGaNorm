@@ -47,7 +47,7 @@ jobs:
           python -m pip install -e ".[dev,sharing]"
 
       - name: Run test suite
-        run: python -m pytest -q -m "not slow and not hf_live"
+        run: python -m pytest -q -m "not slow and not hf_live and not zenodo_live"
 
   hbr-smoke:
     if: github.event_name == 'workflow_dispatch'
