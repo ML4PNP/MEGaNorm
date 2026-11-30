@@ -36,3 +36,7 @@ from .versions import RuntimeVersions, capture_runtime_versions
 from .bundle import BundleLimits, export_model, validate_bundle, load_backend
 
 __all__ += ["BundleLimits", "export_model", "validate_bundle", "load_backend"]
+
+from .templates import hbr_template
+
+__all__ += ["hbr_template"]

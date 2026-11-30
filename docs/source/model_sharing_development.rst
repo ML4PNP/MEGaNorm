@@ -9,15 +9,11 @@ of the existing validated bundles. Local verification uses synthetic HBR bundles
 and a remote-service double, plus the real SDK behind an offline HTTP transport. The live service test is opt-in and must pass in an
 authorized test repository before the Stage 5 remote exit gate is complete.
 
-This is a developer interface. It does not implement ``ModelHub.push`` or
-``ModelHub.fetch`` or the resumable two-provider
-coordinator. A successful upload produces a payload receipt, not a completed
-publication. Local model export, loading, prediction and adaptation work without
-the optional network client.
-
-The internal Zenodo transport described below adds public archival operations.
-Its local checks are separate from the opt-in sandbox acceptance gate. Neither
-transport alone establishes a completed two-provider release.
+The public ``Share`` facade now coordinates these transports and provides exact
+fetch/cache operations. Local fault-injection checks cover publication recovery,
+source identity and cache integrity; live acceptance remains separate. A transport
+payload receipt alone is not a completed publication. No live publication was
+performed while developing this patch.
 
 Install and authenticate
 ------------------------
@@ -27,7 +23,7 @@ Install and authenticate
    python -m pip install -e '.[sharing]'
    hf auth login
 
-The sharing extra supports ``huggingface_hub>=1.33.0,<3``. SDK-boundary checks
+The sharing extra supports ``huggingface_hub>=1.33.0,<=2.5.0``. SDK-boundary checks
 cover 1.33.0, 2.0.0 and 2.5.0; CI runs its main test suite with 2.5.0 and
 the focused transport suite with the older versions. A fresh installation
 selects the newest compatible version. To upgrade an existing installation,
@@ -115,7 +111,7 @@ exact receipts.
 reads pin the commit and enforce the declared byte budget before every local
 write, including an overflow probe. Encoded responses are rejected. Descriptors
 are additionally limited to 64 KiB. Partial downloads and private working files
-are removed on failure. Persistent offline caching remains a later stage.
+are removed on failure. ``Share.fetch`` adds a verified persistent offline cache above this transport.
 
 SDK uploads run in an isolated Python worker. Credentials enter through a private
 stdin pipe, never command-line arguments; only a sanitized status is returned.
@@ -142,8 +138,8 @@ retried; different linkage cannot replace an existing descriptor.
 bundle digest and a strict ``ZenodoReference``. ``DescriptorReceipt`` adds the
 commit containing that document. The descriptor excludes its own commit to avoid
 a circular identity. These methods validate structure and Hugging Face bytes;
-the future publication coordinator must independently confirm that the Zenodo
-record is published and has the intended access policy. Do not use an invented
+the publication coordinator independently confirms that the Zenodo record
+is published and has the intended access policy. Do not use an invented
 DOI to exercise this method on a live repository.
 
 Testing
@@ -333,3 +329,87 @@ Known follow-ups: the final local copy becomes visible before that copy is
 complete, so await successful return before reading it and use a new output
 directory if a process stopped during copying. Atomic final-output visibility
 and deriving the User-Agent version automatically are deferred improvements.
+
+Coordinated publication and recovery
+------------------------------------
+
+``Share.push`` stages validated immutable bytes, checks Hub write permission,
+checks the archive account's model/version history, and claims a conditional
+repository-wide ``meganorm-publication.json`` intent before archival mutation.
+The local bounded journal contains only exact identity and provider references.
+A per-model process lock protects local state; conditional remote intent updates
+protect cooperating writers on different machines. Neither credentials nor
+participant tables are journaled.
+
+The payload is committed, its exact URL is added to Zenodo's approved
+``isIdenticalTo`` metadata, and the identical archive is uploaded and published.
+Only then is ``releases/<version>/release.json`` written and verified. A separate
+immutable ``releases/<version>/receipt.json`` pins that exact descriptor commit,
+so later commits and lost journals do not change the returned release identity.
+The completed intent retains the latest archive family reference for each
+environment; changing accounts cannot silently start a second family. Archive
+metadata and existing payload conflicts are checked before claiming the remote
+intent. A final small intent commit records completion. Retain both the bundle and state
+throughout recovery. The coordinator does not remove or silently expire locks
+belonging to an unfinished remote publication.
+
+.. list-table:: Failure and recovery behavior
+   :header-rows: 1
+   :widths: 35 65
+
+   * - Condition
+     - Behavior
+   * - Same version and digest already complete
+     - Verify both providers and return the completed receipt without archive mutation.
+   * - Same version with different bytes
+     - Reject; use a new version after reviewing the new model.
+   * - Interrupted create response
+     - Reconcile the account's exact identity; never automatically create a second draft.
+   * - Lost journal after draft creation
+     - Block new creation; recover the exact ``draft_id``, including an inherited new-version draft.
+   * - Lost journal before any draft was started
+     - Use ``recover_reserved=True`` to conditionally reclaim the observed reservation; stale writers cannot advance it.
+   * - Definite permission denial before create/publish
+     - Retain a retryable phase; correct permissions and retry the same bundle.
+   * - Ambiguous publish response
+     - Read and reconcile publication; never blindly repeat the publish request.
+   * - Payload or archive uploaded, descriptor missing
+     - Verify existing bytes and continue to descriptor completion.
+   * - Later version of an existing model
+     - Require the prior exact archive reference through ``previous``.
+
+These protections apply to clients honoring the coordinator protocol. Owners
+can still edit provider state outside MEGaNorm. A permanently unavailable or
+ambiguous provider state may require manual account inspection; the coordinator
+does not guess that a failed response implies no side effect.
+
+Verified cache
+--------------
+
+``Share.fetch`` resolves an exact completed release or version DOI and validates
+identity, size, digest, inventory and supported state. It writes into a private
+temporary directory and promotes a complete entry atomically under a digest lock.
+Per-request receipts pin source identity; offline access verifies receipt and
+bytes without constructing network clients. Publication/cache locking uses the
+optional ``filelock`` dependency. A damaged receipt or bundle fails closed. State reads reject special files and
+bound actual bytes. A new source reference is verified against its own remote
+bytes before its first receipt is written, even when the digest is already cached.
+Exact receipt matching includes the descriptor commit.
+
+Only an availability failure permits fallback to the exact archive linked by a
+completed receipt/descriptor. Authorization denial, changed bytes, another model
+or version, and inconsistent linkage are errors. ``Share.load(fetched)`` checks
+the lock receipt again and carries the exact source into adaptation lineage.
+
+Local checks for the public workflow:
+
+.. code-block:: bash
+
+   python -m pytest tests/sharing/test_share.py \
+     tests/sharing/test_publication.py tests/sharing/test_cache.py -q
+
+The rewritten notebook also exercises HBR fitting through MEGaNorm, two-feature
+prediction, calibration, extension, and optional child publication. Offline
+provider doubles validate the complete workflow without publishing. The live
+Hub, Zenodo sandbox and combined cross-provider acceptance gates remain pending;
+local results must not be presented as live-service certification.

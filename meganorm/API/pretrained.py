@@ -33,6 +33,7 @@ class SharedNormativeModel:
         self._bundle_sha256 = bundle_sha256
         self._adaptation_ids = frozenset()
         self._bundle_path = None
+        self._source_reference = None
         self._limits = DEFAULT_LIMITS
 
     @classmethod
@@ -232,7 +233,7 @@ class SharedNormativeModel:
             options={"n_synth_samples": n_synth_samples},
         )
 
-    def export(self, *, output_dir, metadata_reviewed=False):
+    def export(self, *, output_dir, metadata_reviewed=False, limits=None):
         """Re-export this model with unchanged identity and lineage to a new directory."""
         document = self._manifest.model_dump(mode="json", exclude={"files"})
         return export_model(
@@ -240,7 +241,7 @@ class SharedNormativeModel:
             metadata=document,
             output_dir=output_dir,
             metadata_reviewed=metadata_reviewed,
-            limits=self._limits,
+            limits=self._limits if limits is None else limits,
         )
 
     def _adapt(
@@ -319,6 +320,11 @@ class SharedNormativeModel:
                 model_id=self._manifest.model_id,
                 version=self._manifest.version,
                 bundle_sha256=self._bundle_sha256,
+                source=(
+                    self._source_reference.model_dump(mode="json")
+                    if self._source_reference is not None
+                    else None
+                ),
             ),
             settings=dict(
                 parent_categories=[c.model_dump(mode="json") for c in batch.categories],

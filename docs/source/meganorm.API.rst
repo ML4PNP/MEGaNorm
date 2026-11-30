@@ -23,6 +23,13 @@ existing SLURM workflow. ``Pipeline`` does not submit cluster jobs.
 .. automodule:: meganorm.API.modeling
    :members: NormativeModel
 
+.. automodule:: meganorm.API.sharing
+   :members: Share
+
+.. autofunction:: meganorm.sharing.hbr_template
+
+.. autofunction:: meganorm.utils.synthetic.make_cohort
+
 .. automodule:: meganorm.API.pretrained
    :members: SharedNormativeModel
 

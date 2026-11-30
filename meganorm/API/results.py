@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 import pandas as pd
+from meganorm.sharing.versions import RuntimeVersions
 
 
 @dataclass
@@ -101,3 +102,4 @@ class NormativeResults:
     output_dir: Path
     paths: dict[str, Path]
     summary: dict
+    training_runtime: RuntimeVersions | None = None

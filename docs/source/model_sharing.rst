@@ -1,14 +1,19 @@
 Portable normative models
 =========================
 
-MEGaNorm can export a fitted normative model for local reuse without bundling
-participant records or prediction outputs. The export is a single ZIP archive;
-loading it restores a native PCNToolkit model. Remote publication is not yet
-available through this interface.
+Use ``Share`` to prepare, publish, fetch and load portable normative models.
+Fit through MEGaNorm's ``NormativeModel`` API, export a reviewed bundle, then
+publish it to Hugging Face and Zenodo. Loaded models provide prediction,
+calibration and extension. ``SharedNormativeModel`` remains supported as the
+loaded model type.
 
-Developers can test the internal Hugging Face transport described in
-:doc:`model_sharing_development`. The combined Hugging Face/Zenodo publication
-workflow is still under development.
+For the complete HBR example, download the
+:download:`model-sharing tutorial <../../notebooks/model_sharing_tutorial.ipynb>`.
+It uses the package's ``make_cohort`` utility and runs locally by default.
+Remote publication requires explicit opt-in. Local export/load/prediction do
+not require network clients. Fetch and publication require ``meganorm[sharing]``.
+Operational verification and outstanding live-provider acceptance gates are
+recorded in :doc:`model_sharing_development`.
 
 Supported models
 ----------------
@@ -16,10 +21,10 @@ Supported models
 The initial adapter supports PCNToolkit 1.4.0 models with one or more responses, one
 continuous covariate, one site batch effect, and standard input/output scalers:
 
-* ``blr-default-site``: default, unwarped BLR with linear basis functions.
 * ``hbr-shashb-linear-site``: SHASHb with a linear mean, a random site intercept,
   and the audited constant sigma, epsilon, and delta priors. Arbitrary SHASHb
   configurations are not interchangeable with this profile.
+* ``blr-default-site``: default, unwarped BLR with linear basis functions.
 
 The HBR profile uses Normal(0, 1) for the mean slope; default random-intercept
 priors; Normal(0, 1) with softplus(0, 1) for sigma; Normal(0, 0.5) for epsilon;
@@ -35,21 +40,11 @@ capabilities.
 Multiple IDPs in one bundle
 ---------------------------
 
-Export the fitted PCNToolkit ``NormativeModel`` containing all your IDPs. List
-all response names in ``metadata["responses"]``, each with its unit and a unique
-safe ``storage_key``. The names must match the fitted models exactly; this
-interface exports the whole collection. Loading returns the same native model
-container, with response order taken from the metadata.
-
-For example, a model fitted on three responses can declare:
-
-.. code-block:: python
-
-   metadata["responses"] = [
-       {"name": "alpha_power", "unit": "V^2", "storage_key": "alpha"},
-       {"name": "beta_power", "unit": "V^2", "storage_key": "beta"},
-       {"name": "theta_power", "unit": "V^2", "storage_key": "theta"},
-   ]
+Fit all your IDPs through the MEGaNorm API, then pass its ``NormativeResults``
+to ``Share.export``. The exporter infers the fitted response collection; supply
+units for every response and covariate. All fitted responses are included.
+The advanced ``export_model`` interface still accepts explicit response
+metadata, including separate scientific names and safe storage keys.
 
 Each IDP retains its own native regression model and output scaler. The input
 scalers and site configuration are shared. All IDPs must satisfy the same
@@ -63,52 +58,123 @@ payload files, plus the manifest, README, and license. BLR has no posterior
 files and uses ``p + 1`` model payload files. All are packaged in one
 ``model.zip``; the individual files do not need separate repository entries.
 
-Export and load
----------------
+Fit, prepare and load
+---------------------
 
-Use the native fitted model, available as ``results.model`` after fitting through
-MEGaNorm's modeling API. Supply publication metadata as a dictionary, leaving
-out ``files``: the exporter builds the inventory and hashes itself.
+Start with a supported HBR template and fit through MEGaNorm:
 
 .. code-block:: python
 
-   from meganorm.sharing import export_model, validate_bundle, load_backend
+   from meganorm.API import NormativeModel, Share
+   from meganorm.sharing import hbr_template
 
-   bundle = export_model(
-       results.model,
-       metadata=metadata,
-       output_dir="shared_model_v1",
-       metadata_reviewed=True,
+   results = NormativeModel(
+       estimator=hbr_template(),
+       covariates=["age"], batch_effects=["site"],
+       output_dir="local_fit", save_models=False, save_plots=False,
+       evaluate=False,
+   ).fit(training_data, responses=["roi"], train_fraction=None)
+
+Review convergence and scientific suitability independently of export validity.
+The helper selects the supported SHASHb profile; a generic default ``HBR()`` may
+use a different likelihood. Sampling counts can be configured explicitly.
+
+``Share.export`` infers the operational model definitions and uses software
+versions recorded at fit time. It cannot infer physical units, preprocessing
+history, authorship or publication consent. Supply those explicitly:
+
+.. code-block:: python
+
+   bundle = Share.export(
+       results,
+       model_id="my-lab/reference-model", version="1.0.0",
+       units={"age": "years", "roi": "V"},
+       preprocessing={
+           "modality": "EEG", "paradigm": "rest", "space": "sensor",
+           "pipeline_version": "1.0.0",  # Actual feature-pipeline version.
+           "config": processing_config,  # Actual finite JSON-compatible config.
+           "description": "Describe the approved feature extraction settings.",
+       },
+       metadata={
+           "title": "Reference model", "description": "Describe its intended use.",
+           "authors": ["Researcher Name"], "license": "CC-BY-4.0",
+       },
+       output_dir="shared_model_v1", metadata_reviewed=True,
    )
-   report = validate_bundle(bundle.path, expected_sha256=bundle.bundle_sha256)
-   model = load_backend(bundle.path, expected_sha256=bundle.bundle_sha256)
+   assert Share.validate(bundle).valid
+   model = Share.load(bundle)
 
-   # local_data is a PCNToolkit NormData object with matching feature definitions.
-   model.predict(local_data)
-   predictions = local_data["Yhat"]
-   z_scores = local_data["Z"]
+Supply either ``config`` (hashed automatically) or ``config_sha256``, not both.
+The preprocessing pipeline version is independent of the fitting environment.
+Older ``NormativeResults`` without recorded training versions require an
+explicit provenance-aware export through ``export_model``; the facade does not
+guess historical versions from the current environment.
 
-The destination must not already exist. ``bundle.path`` points to
-``shared_model_v1/model.zip``. Keep ``bundle.bundle_sha256`` separately if you
-want to verify the exact archive later. Hashes prove consistency with the
-expected bytes, not publisher identity or scientific validity.
+The destination must be new and receives only ``model.zip``. Keep the digest
+separately. An explicit ``limits`` budget is honored during export; re-export
+without one retains the loaded model's budget. Hashes prove consistency with expected bytes, not publisher identity
+or scientific validity. Model parameters and necessary aggregates are retained;
+participant rows and analysis outputs are excluded. Inferred public labels
+matching known participant IDs are rejected. Scientific response names are
+retained with separate portable storage keys. Review free text and public
+site labels before confirming ``metadata_reviewed=True``.
 
-Loading disables ordinary prediction output writes. Predictions and z-scores
-remain in your local data object. The native backend's ``transfer`` and ``extend``
-methods retain PCNToolkit's own output behavior. Use ``SharedNormativeModel``
-below to contain their working files and export validated child models.
+Publish, fetch and reuse offline
+--------------------------------
+
+Install ``meganorm[sharing]``, create a public ungated model repository matching
+``model_id``, and authenticate locally with ``hf auth login``. Configure
+``ZENODO_SANDBOX_TOKEN`` for sandbox testing, or ``ZENODO_TOKEN`` for deliberate
+production publication. Never put credentials in notebooks or model metadata.
+
+.. code-block:: python
+
+   preview = Share.push(bundle, dry_run=True, metadata_reviewed=True)
+   release = Share.push(
+       bundle, state_dir="publication_state",
+       zenodo_environment="sandbox", metadata_reviewed=True,
+   )
+   # Save release.model_dump_json() as the exact publication receipt.
+   fetched = Share.fetch(release, cache_dir="model_cache")
+   model = Share.load(fetched)
+   cached = Share.fetch(release, cache_dir="model_cache", offline=True)
+
+Hugging Face is a real public service even when Zenodo uses its sandbox.
+Production publication uses ``zenodo_environment="production"``. Cite the
+specific production version DOI and retain the bundle digest in analyses;
+sandbox DOIs are test references. Only a completed two-provider verification
+returns ``PublishedRelease``. Neither a payload upload nor a reserved DOI is
+completed publication.
+
+Alternatively, call ``Share.fetch("my-lab/reference-model", version="1.0.0")``
+or pass an exact Zenodo version DOI. Moving ``latest`` references and repository
+names without a version are rejected. A receipt pins exact commits and permits
+fallback to the identical linked archive on availability failure. Authorization,
+integrity and identity failures remain errors. Corrupt cached bytes are rejected;
+offline mode never contacts either service. Loaded/fetched parents are not
+modified by prediction or adaptation. Load the ``FetchedModel`` object through
+``Share.load`` to retain its exact source in child lineage.
+
+Retry an interrupted ``Share.push`` with the same bundle and ``state_dir``.
+Keep the bundle and journal; refitting under the same version can produce a
+conflicting digest. Uncertain mutations are reconciled without blind repetition.
+Lost state can require explicit recovery with the existing ``draft_id``. If the
+remote intent is still reserved and no draft was started, use
+``recover_reserved=True`` to reclaim that exact reservation conditionally. For a
+later version of the same model ID, provide ``previous=release.zenodo``. The
+failure/recovery matrix is in :doc:`model_sharing_development`.
 
 Predict with local measurements
 -------------------------------
 
-Use ``SharedNormativeModel`` for validated prediction from a DataFrame or an
+Use a model returned by ``Share.load`` for validated prediction from a DataFrame or an
 existing ``FeatureDataset``. For the single-response example below:
 
 .. code-block:: python
 
-   from meganorm.API import SharedNormativeModel
+   from meganorm.API import Share
 
-   model = SharedNormativeModel.load(
+   model = Share.load(
        "shared_model_v1/model.zip",
        expected_sha256=bundle.bundle_sha256,
    )
@@ -227,8 +293,9 @@ retained under explicit validation. No remote publication occurs.
 
 .. code-block:: python
 
-   restored = SharedNormativeModel.load("calibrated_model_v1/model.zip")
-   copied_bundle = restored.export(
+   restored = Share.load("calibrated_model_v1/model.zip")
+   copied_bundle = Share.export(
+       restored,
        output_dir="calibrated_model_copy", metadata_reviewed=True,
    )
 
@@ -240,9 +307,11 @@ cannot be recognized as the same person. Keep your calibration/evaluation split
 locally and enforce it when reloading or sharing a model. Original training
 identifiers are likewise unavailable from the parent bundle.
 
-Metadata example
-----------------
+Advanced explicit manifest example
+----------------------------------
 
+The low-level ``export_model`` interface remains available when you need an
+explicit manifest. Prefer ``Share.export`` for new MEGaNorm fits.
 The following example describes one synthetic HBR model using the
 ``hbr-shashb-linear-site`` profile above. Replace the values
 with the model's actual feature definitions, training provenance, preprocessing

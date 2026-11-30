@@ -40,6 +40,7 @@ from .errors import (
 )
 from .schema import (
     ModelBundle,
+    HuggingFaceReference,
     ModelId,
     PublicationMetadata,
     ReleaseVersion,
@@ -79,6 +80,7 @@ class ZenodoDraft(BundleIdentity):
     publish_url: str
     metadata: PublicationMetadata
     previous: ZenodoReference | None = None
+    huggingface: HuggingFaceReference | None = None
 
 
 class ZenodoRecord(BundleIdentity):
@@ -87,10 +89,23 @@ class ZenodoRecord(BundleIdentity):
     reference: ZenodoReference
     record_url: str
     download_url: str
+    huggingface: HuggingFaceReference | None = None
+
+
+class ArchiveVersion(BundleIdentity):
+    """An account-owned exact version; no raw provider metadata is retained."""
+
+    reference: ZenodoReference
+    concept_id: str
+    submitted: bool
 
 
 class _NotFound(TransportError):
     pass
+
+
+class _MutationDenied(AuthorizationError):
+    """The mutation request itself was denied, so no uncertain write occurred."""
 
 
 class _NoRedirect(HTTPRedirectHandler):
@@ -177,9 +192,40 @@ def _remote_identity(document):
     return identity
 
 
+def _hub_link(document, identity):
+    links = document["metadata"].get("related_identifiers", [])
+    if links == []:
+        return None
+    if not isinstance(links, list) or len(links) != 1 or not isinstance(links[0], dict):
+        raise PrivacyError("Only the exact validated model payload may be linked.")
+    item = links[0]
+    if (
+        set(item) - {"identifier", "relation", "scheme", "resource_type"}
+        or item.get("relation") != "isIdenticalTo"
+        or item.get("scheme", "url") != "url"
+        or item.get("resource_type", "other") != "other"
+    ):
+        raise PrivacyError("Unreviewed related identifiers are present.")
+    prefix = f"https://huggingface.co/{identity.model_id}/resolve/"
+    suffix = f"/releases/{identity.version}/model.zip"
+    url = item.get("identifier")
+    if (
+        not isinstance(url, str)
+        or not url.startswith(prefix)
+        or not url.endswith(suffix)
+    ):
+        raise IntegrityError("Archival linkage does not identify this model version.")
+    return _parse(
+        HuggingFaceReference,
+        dict(repo_id=identity.model_id, commit=url[len(prefix) : -len(suffix)]),
+    )
+
+
 def _check_metadata(document, identity, publication=None):
     """Accept only reviewed depositor fields and narrowly typed service defaults."""
     actual = dict(document["metadata"])
+    _hub_link(document, identity)
+    actual.pop("related_identifiers", None)
     if "resource_type" in actual:
         resource = actual.pop("resource_type")
         if resource not in ({"type": "other"}, {"type": "other", "title": "Other"}):
@@ -388,8 +434,17 @@ class ZenodoTransport:
             raise IntegrityError("Zenodo environment does not match the reference.")
         return ref
 
-    def _open(self, method, url, *, authenticated, data=None, size=None):
+    def _open(self, method, url, *, authenticated, data=None, size=None, page=None):
         url = self._url(url)
+        if page is not None:
+            if (
+                method != "GET"
+                or url != self.origin + "/api/deposit/depositions"
+                or type(page) is not int
+                or not 1 <= page <= 1000
+            ):
+                raise IntegrityError("Invalid archive listing request.")
+            url += f"?all_versions=true&page={page}&size=100"
         headers = {
             "Accept": "application/json",
             "Accept-Encoding": "identity",
@@ -438,7 +493,16 @@ class ZenodoTransport:
         raise error
 
     def _request(
-        self, method, url, *, payload=None, stream=None, size=None, authenticated=True
+        self,
+        method,
+        url,
+        *,
+        payload=None,
+        stream=None,
+        size=None,
+        authenticated=True,
+        array=False,
+        page=None,
     ):
         data = (
             json.dumps(payload, allow_nan=False).encode()
@@ -449,7 +513,12 @@ class ZenodoTransport:
             raise IntegrityError("Zenodo metadata exceeds the size limit.")
         try:
             with self._open(
-                method, url, authenticated=authenticated, data=data, size=size
+                method,
+                url,
+                authenticated=authenticated,
+                data=data,
+                size=size,
+                **({"page": page} if page is not None else {}),
             ) as response:
                 if response.status == 204:
                     return None
@@ -460,7 +529,7 @@ class ZenodoTransport:
                     object_pairs_hook=pairs,
                     parse_constant=lambda _: _parse(dict, None),
                 )
-                if isinstance(result, dict):
+                if isinstance(result, list if array else dict):
                     return result
         except (OSError, HTTPException, UnicodeError, json.JSONDecodeError):
             pass
@@ -526,6 +595,7 @@ class ZenodoTransport:
             publish_url=doc["links"]["publish"],
             metadata=metadata,
             previous=previous,
+            huggingface=_hub_link(doc, identity),
         )
 
     def _check(self, draft):
@@ -713,7 +783,9 @@ class ZenodoTransport:
                     action = self._request("POST", link)
                 except AuthorizationError:
                     self._uncertain_versions.discard(previous.record_id)
-                    raise
+                    raise _MutationDenied(
+                        "Zenodo denied the new-version request."
+                    ) from None
                 except TransportError:
                     action = self._dep(previous.record_id)
                 if _number(action["id"]) != previous.record_id:
@@ -771,7 +843,9 @@ class ZenodoTransport:
                 )
             except AuthorizationError:
                 self._uncertain_create = None
-                raise
+                raise _MutationDenied(
+                    "Zenodo denied the draft-creation request."
+                ) from None
             except TransportError:
                 created = None
             if created is None:
@@ -908,7 +982,9 @@ class ZenodoTransport:
                 self._request("POST", draft.publish_url)
             except AuthorizationError:
                 self._uncertain_publish.discard(number)
-                raise
+                raise _MutationDenied(
+                    "Zenodo denied the publication request."
+                ) from None
             except TransportError:
                 pass
             doc = self._check(draft)
@@ -924,7 +1000,10 @@ class ZenodoTransport:
             raise IncompletePublicationError(
                 "Published deposition is not yet readable as a public record."
             )
-        if _identity(record) != _identity(draft):
+        if (
+            _identity(record) != _identity(draft)
+            or record.huggingface != draft.huggingface
+        ):
             raise IntegrityError("Published archive identity differs from the draft.")
         with self._verified(public, _identity(draft), public=True):
             pass
@@ -965,6 +1044,7 @@ class ZenodoTransport:
             reference=ref,
             record_url=landing,
             download_url=entry[0],
+            huggingface=_hub_link(doc, identity),
         )
         return doc, record
 
@@ -972,6 +1052,102 @@ class ZenodoTransport:
     def get_record(self, reference):
         """Read an exact public version, rejecting concept aliases and restrictions."""
         return self._public(reference)[1]
+
+    @_safe
+    def list_model_versions(self, model_id):
+        """Inspect all owned deposit versions to prevent historical conflicts."""
+        model_id = _parse(ModelId, model_id)
+        found, seen = [], set()
+        for page in range(1, 1001):
+            records = self._request(
+                "GET", self.origin + "/api/deposit/depositions", array=True, page=page
+            )
+            if len(records) > 100:
+                raise IntegrityError("Invalid archival version listing.")
+            for doc in records:
+                number = _number(doc["id"])
+                if number in seen:
+                    raise IntegrityError(
+                        "Archive listing repeats a record; retry a stable listing."
+                    )
+                seen.add(number)
+                notes = doc.get("metadata", {}).get("notes", "")
+                if not isinstance(notes, str) or not notes.startswith(IDENTITY_PREFIX):
+                    continue
+                identity = _remote_identity(doc)
+                if identity.model_id != model_id:
+                    continue
+                if type(doc.get("submitted")) is not bool:
+                    raise IntegrityError("Invalid archival version state.")
+                doi = doc.get("doi") or doc["metadata"].get("prereserve_doi", {}).get(
+                    "doi"
+                )
+                found.append(
+                    ArchiveVersion(
+                        **identity.model_dump(),
+                        reference=self._reference(
+                            dict(
+                                environment=self.environment,
+                                record_id=number,
+                                version_doi=doi,
+                            )
+                        ),
+                        concept_id=_number(doc["conceptrecid"]),
+                        submitted=doc["submitted"],
+                    )
+                )
+            if len(records) < 100:
+                return found
+        raise IntegrityError("Archive listing exceeds the inspection limit.")
+
+    @_safe
+    def link_payload(self, draft, receipt):
+        """Add only the exact verified payload URL before archival publication."""
+        from .huggingface import PayloadReceipt
+
+        draft = _parse(ZenodoDraft, draft)
+        receipt = _parse(PayloadReceipt, receipt)
+        if (
+            receipt.repo_id,
+            receipt.version,
+            receipt.bundle_sha256,
+            receipt.size_bytes,
+        ) != (draft.model_id, draft.version, draft.bundle_sha256, draft.size_bytes):
+            raise IntegrityError("Payload linkage differs from the archive identity.")
+        reference = HuggingFaceReference(repo_id=receipt.repo_id, commit=receipt.commit)
+        doc = self._check(draft)
+        if draft.huggingface is not None:
+            if draft.huggingface != reference:
+                raise VersionConflictError(
+                    "Archive already links another payload revision."
+                )
+            return draft
+        if doc["submitted"]:
+            raise VersionConflictError(
+                "Published metadata cannot be changed by this workflow."
+            )
+        metadata = _metadata(_identity(draft), draft.metadata)
+        metadata["related_identifiers"] = [
+            {
+                "relation": "isIdenticalTo",
+                "identifier": f"https://huggingface.co/{receipt.repo_id}/resolve/{receipt.commit}/releases/{receipt.version}/model.zip",
+            }
+        ]
+        try:
+            self._request("PUT", draft.deposition_url, payload={"metadata": metadata})
+        except TransportError:
+            pass
+        linked = self._draft(
+            self._dep(draft.reference.record_id),
+            _identity(draft),
+            draft.metadata,
+            draft.previous,
+        )
+        if linked.huggingface != reference:
+            raise IncompletePublicationError(
+                "Payload linkage is unconfirmed; reconcile before publication."
+            )
+        return linked
 
     @_safe
     def download_bundle(self, reference, *, expected_sha256, output_dir):

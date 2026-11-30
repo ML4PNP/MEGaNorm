@@ -18,9 +18,9 @@ from types import SimpleNamespace
 from urllib.parse import urlsplit
 from urllib.request import build_opener, HTTPRedirectHandler, Request
 from tempfile import TemporaryDirectory
-from typing import Annotated
+from typing import Annotated, Literal
 
-from pydantic import BaseModel, Field, TypeAdapter, ValidationError
+from pydantic import BaseModel, Field, TypeAdapter, ValidationError, model_validator
 
 from .bundle import (
     DEFAULT_LIMITS,
@@ -43,6 +43,7 @@ from .schema import (
     GitCommit,
     ModelBundle,
     ModelId,
+    PublishedRelease,
     ReleaseVersion,
     SHA256,
     ZenodoReference,
@@ -51,6 +52,42 @@ from .schema import (
 
 ENDPOINT = "https://huggingface.co"
 DESCRIPTOR_LIMIT = 64 * 1024
+PUBLICATION_INTENT = "meganorm-publication.json"
+
+
+class PublicationIntent(_StrictModel):
+    """Conditional repository-wide ownership and durable mutation intent."""
+
+    schema_version: Literal[1] = 1
+    operation_id: Annotated[str, Field(pattern=r"^[0-9a-f]{32}$")]
+    mutation_id: Annotated[str, Field(pattern=r"^[0-9a-f]{32}$")]
+    repo_id: ModelId
+    version: ReleaseVersion
+    bundle_sha256: SHA256
+    environment: Literal["sandbox", "production"]
+    phase: Literal[
+        "reserved",
+        "creating",
+        "draft",
+        "payload",
+        "linked",
+        "uploaded",
+        "publishing",
+        "complete",
+    ]
+    zenodo: ZenodoReference | None = None
+    previous: ZenodoReference | None = None
+    payload_commit: GitCommit | None = None
+    descriptor_commit: GitCommit | None = None
+    archives: dict[Literal["sandbox", "production"], ZenodoReference] = Field(
+        default_factory=dict, max_length=2
+    )
+
+    @model_validator(mode="after")
+    def archive_environments(self):
+        if any(name != ref.environment for name, ref in self.archives.items()):
+            raise ValueError("Archive history belongs to another environment.")
+        return self
 
 
 class _UploadPolicyError(IntegrityError):
@@ -124,7 +161,7 @@ class DescriptorReceipt:
 
 def _parse(kind, value):
     if isinstance(value, BaseModel):
-        value = value.model_dump(mode="json")
+        value = value.model_dump(mode="python")
     try:
         return TypeAdapter(kind).validate_python(value, strict=True)
     except (ValidationError, TypeError, ValueError):
@@ -605,5 +642,140 @@ class HuggingFaceTransport:
             repo_id,
             head,
             [CommitOperationAdd(path_in_repo=name, path_or_fileobj=_json(descriptor))],
+            reconcile,
+        )
+
+    def _intent_at(self, repo_id, commit):
+        entries = self._call(
+            self._api.get_paths_info,
+            repo_id,
+            [PUBLICATION_INTENT],
+            revision=commit,
+            repo_type="model",
+        )
+        if not entries:
+            return None
+        if (
+            len(entries) != 1
+            or entries[0].path != PUBLICATION_INTENT
+            or type(entries[0].size) is not int
+            or not 0 < entries[0].size <= DESCRIPTOR_LIMIT
+        ):
+            raise IntegrityError("Invalid publication intent inventory.")
+        with TemporaryDirectory(prefix="meganorm-intent-") as temp:
+            path = self._fetch(
+                repo_id, PUBLICATION_INTENT, commit, entries[0].size, Path(temp)
+            )
+            intent = _parse(PublicationIntent, read_json(path, DESCRIPTOR_LIMIT))
+        if intent.repo_id != repo_id:
+            raise IntegrityError("Publication intent belongs to another repository.")
+        return intent
+
+    def _completion_at(self, repo_id, version, commit):
+        name = f"releases/{version}/receipt.json"
+        entries = self._call(
+            self._api.get_paths_info,
+            repo_id,
+            [name],
+            revision=commit,
+            repo_type="model",
+        )
+        if not entries:
+            return None
+        if (
+            len(entries) != 1
+            or entries[0].path != name
+            or type(entries[0].size) is not int
+            or not 0 < entries[0].size <= DESCRIPTOR_LIMIT
+        ):
+            raise IntegrityError("Invalid completion receipt inventory.")
+        with TemporaryDirectory(prefix="meganorm-completion-") as temp:
+            path = self._fetch(repo_id, name, commit, entries[0].size, Path(temp))
+            release = _parse(PublishedRelease, read_json(path, DESCRIPTOR_LIMIT))
+        if (release.model_id, release.version) != (repo_id, version):
+            raise IntegrityError("Completion receipt belongs to another model version.")
+        return release
+
+    def read_completion(self, repo_id, version):
+        """Read the immutable exact release pin; provider bytes need verification."""
+        repo_id, version = self._repo(repo_id), _parse(ReleaseVersion, version)
+        return self._completion_at(repo_id, version, self.preflight(repo_id))
+
+    def write_completion(self, release):
+        """Persist a verified descriptor pin without a self-referential commit."""
+        from huggingface_hub import CommitOperationAdd
+
+        release = _parse(PublishedRelease, release)
+        head = self.preflight(release.model_id, write=True)
+        expected = HubDescriptor(
+            repo_id=release.model_id,
+            version=release.version,
+            payload_commit=release.huggingface.commit,
+            bundle_sha256=release.bundle_sha256,
+            zenodo=release.zenodo,
+        )
+        actual = self.read_descriptor(
+            release.model_id, release.version, revision=release.descriptor_commit
+        )
+        if actual is None or actual.descriptor != expected:
+            raise IntegrityError(
+                "Completion receipt does not pin the verified descriptor."
+            )
+
+        def reconcile(commit):
+            existing = self._completion_at(release.model_id, release.version, commit)
+            if existing is not None and existing != release:
+                raise VersionConflictError(
+                    "This version already has a different completed receipt."
+                )
+            return existing
+
+        existing = reconcile(head)
+        if existing is not None:
+            return existing
+        return self._commit(
+            release.model_id,
+            head,
+            [
+                CommitOperationAdd(
+                    path_in_repo=f"releases/{release.version}/receipt.json",
+                    path_or_fileobj=_json(release),
+                )
+            ],
+            reconcile,
+        )
+
+    def read_publication_intent(self, repo_id):
+        """Read the durable writer state; an unfinished owner never expires."""
+        repo_id = self._repo(repo_id)
+        return self._intent_at(repo_id, self.preflight(repo_id))
+
+    def write_publication_intent(self, intent, *, expected):
+        """Conditionally replace exactly the observed intent, including its nonce."""
+        from huggingface_hub import CommitOperationAdd
+
+        intent = _parse(PublicationIntent, intent)
+        expected = None if expected is None else _parse(PublicationIntent, expected)
+        head = self.preflight(intent.repo_id, write=True)
+        current = self._intent_at(intent.repo_id, head)
+        if current == intent:
+            return current
+        if current != expected:
+            raise VersionConflictError(
+                "Another publisher changed the operation; reconcile before retrying."
+            )
+
+        def reconcile(commit):
+            actual = self._intent_at(intent.repo_id, commit)
+            return actual if actual == intent else None
+
+        return self._commit(
+            intent.repo_id,
+            head,
+            [
+                CommitOperationAdd(
+                    path_in_repo=PUBLICATION_INTENT, path_or_fileobj=_json(intent)
+                )
+            ],
             reconcile,
         )

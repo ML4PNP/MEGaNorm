@@ -17,6 +17,7 @@ from .datasets import _path
 from ._metadata import normalize_ids
 from ._pcntoolkit import extract_test_outputs, prepare_data
 from .results import FeatureDataset, NormativeResults
+from meganorm.sharing.versions import capture_runtime_versions
 
 _LOG = logging.getLogger("meganorm.API.modeling")
 
@@ -285,6 +286,7 @@ class NormativeModel:
                 else:
                     shutil.rmtree(path)
         root.mkdir(parents=True, exist_ok=True)
+        training_runtime = capture_runtime_versions()
         model = nm_model_train(
             train=train,
             test=test,
@@ -364,4 +366,5 @@ class NormativeModel:
             root,
             paths,
             summary,
+            training_runtime,
         )

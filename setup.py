@@ -37,7 +37,7 @@ setup(
     python_requires=">=3.12,<3.13",
     install_requires=load_requirements(),
     extras_require={
-        "sharing": ["huggingface_hub>=1.33.0,<=2.5.0"],
+        "sharing": ["huggingface_hub>=1.33.0,<=2.5.0", "filelock>=3.12"],
         "dev": [
             "black",
             "pytest",
