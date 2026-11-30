@@ -27,10 +27,29 @@ Install and authenticate
    python -m pip install -e '.[sharing]'
    hf auth login
 
-The transport was checked against ``huggingface_hub==1.33.0`` and
-``httpx==0.29.0``. The sharing extra pins ``huggingface_hub==1.33.0`` because
-ignore handling and transfer behavior were checked against this SDK version.
-Upgrade the pin only after rerunning the SDK-boundary checks.
+The sharing extra supports ``huggingface_hub>=1.33.0,<3``. SDK-boundary checks
+cover 1.33.0, 2.0.0 and 2.5.0; CI runs its main test suite with 2.5.0 and
+the focused transport suite with the older versions. A fresh installation
+selects the newest compatible version. To upgrade an existing installation,
+run this from the checkout root in the environment used by your application:
+
+.. code-block:: bash
+
+   python -m pip install --upgrade -e '.[sharing]' huggingface_hub
+   python -m pip show huggingface_hub
+
+Restart an already running notebook kernel after installation. Installing the
+extra alone can leave an existing, compatible SDK version in place.
+
+The upload worker uses ``huggingface_hub.utils.httpx`` to select the SDK's HTTP
+stack (``httpx`` on 1.x, ``httpx2`` on 2.x). This keeps transport-error retries
+and response handling compatible across both major versions. Let the SDK
+resolve its HTTP dependencies; a separate HTTP client pin is not required.
+The required-file ignore check still uses the SDK's private ``_should_ignore``
+flag because its public commit API can silently omit ignored additions. The
+offline SDK tests protect this behavior, LFS request guards and retry/log
+handling; rerun them when upgrading the tested SDK versions.
+
 Use a token scoped to the intended test repository. The SDK uses its local token
 store or ``HF_TOKEN``. Keep tokens out of source code, notebooks, reports and
 model metadata.

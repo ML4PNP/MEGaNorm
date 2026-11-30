@@ -24,7 +24,7 @@ setup(
     description="A Python package for normative modeling on large-scale EEG and MEG data.",
     long_description=open("README.md", encoding="utf-8").read(),
     long_description_content_type="text/markdown",
-    author="Seyed Mostafa Kia, Mohammad Zamanzadeh, Ymke Verduyn",
+    author="Mohammad Zamanzadeh, Ymke Verduyn, Seyed Mostafa Kia",
     license="GNU GPLv3",
     url=metadata["repository"],
     project_urls={
@@ -37,7 +37,7 @@ setup(
     python_requires=">=3.12,<3.13",
     install_requires=load_requirements(),
     extras_require={
-        "sharing": ["huggingface_hub==1.33.0"],
+        "sharing": ["huggingface_hub>=1.33.0,<=2.5.0"],
         "dev": [
             "black",
             "pytest",

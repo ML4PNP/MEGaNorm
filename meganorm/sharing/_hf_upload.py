@@ -31,7 +31,9 @@ def _guard_request(request):
 
 
 def _client_factory():
-    import httpx
+    # The SDK exports its HTTP stack: httpx on 1.x, httpx2 on 2.x.
+    # Matching it keeps response handling and transport-error retries intact.
+    from huggingface_hub.utils import httpx
 
     return httpx.Client(
         event_hooks={"request": [_guard_request]},
@@ -83,7 +85,7 @@ def perform_upload(payload):
                 num_threads=1,
                 free_memory=False,
             )
-            # SDK 1.33 mutates these flags and otherwise silently drops ignored
+            # The SDK mutates these flags and otherwise silently drops ignored
             # additions. Refuse the entire commit, including the identity record.
             if any(op._should_ignore is not False for op in operations):
                 return {"error": "ignored"}

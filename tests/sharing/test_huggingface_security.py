@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import pytest
 
 pytest.importorskip("huggingface_hub")
-import httpx
+from huggingface_hub.utils import httpx
 import huggingface_hub
 from huggingface_hub import CommitOperationAdd
 
@@ -104,11 +104,18 @@ def sdk_boundary(monkeypatch):
     import huggingface_hub.utils._http as sdk_http
     import subprocess
 
+    for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
+        monkeypatch.delenv(name, raising=False)
+        monkeypatch.delenv(name.lower(), raising=False)
     requests = []
     state = {"ignored": None, "verify_host": "huggingface.co", "fail_upload": False}
     monkeypatch.setattr(sdk_http.time, "sleep", lambda seconds: None)
 
     def handler(request):
+        # Respond using the client's actual HTTP stack, including an older
+        # factory accidentally supplied to a newer SDK.
+        httpx = importlib.import_module(type(request).__module__.split(".")[0])
+        request.read()
         requests.append(request)
         if request.url.path.endswith("/preupload/main"):
             return httpx.Response(
@@ -149,7 +156,10 @@ def sdk_boundary(monkeypatch):
             )
         if request.url.host == "storage.example":
             if state["fail_upload"]:
+                failure = state["fail_upload"]
                 state["fail_upload"] = False
+                if failure == "timeout":
+                    raise httpx.ReadTimeout("temporary upload timeout", request=request)
                 return httpx.Response(503)
             return httpx.Response(200)
         if request.url.path == "/verify":
@@ -170,7 +180,21 @@ def sdk_boundary(monkeypatch):
             return httpx.Response(503)
         raise AssertionError(f"Unexpected HTTP path: {request.url.path}")
 
-    http = httpx.Client(transport=httpx.MockTransport(handler), follow_redirects=True)
+    # Exercise the production factory and hooks. Replace only the network
+    # boundary for both HTTP stacks; no request can leave this test process.
+    for module_name in {"httpx", httpx.__name__}:
+        try:
+            request_http = importlib.import_module(module_name)
+        except ModuleNotFoundError:
+            continue
+        monkeypatch.setattr(
+            request_http.HTTPTransport,
+            "handle_request",
+            lambda _, request: handler(request),
+        )
+    from meganorm.sharing import _hf_upload as worker
+
+    http = worker._client_factory()
     monkeypatch.setattr(sdk_http, "_GLOBAL_CLIENT", http)
     monkeypatch.setattr(sdk_http, "_GLOBAL_CLIENT_FACTORY", lambda: http)
 
@@ -228,13 +252,15 @@ def test_upload_signed_urls_are_absent_from_logs(sdk_boundary, caplog):
     assert TOKEN not in caplog.text
 
 
-def test_retry_signed_urls_are_absent_from_logs(sdk_boundary, caplog):
+@pytest.mark.parametrize("failure", ["status", "timeout"])
+def test_retry_signed_urls_are_absent_from_logs(sdk_boundary, caplog, failure):
     state, requests, _ = sdk_boundary
-    state["fail_upload"] = True
+    state["fail_upload"] = failure
     caplog.set_level(logging.DEBUG)
     client = HuggingFaceTransport(token=TOKEN)
     assert client._commit(REPO, HEAD, operations(), lambda commit: commit) == "c" * 40
-    assert sum(r.url.host == "storage.example" for r in requests) == 2
+    uploads = [r for r in requests if r.url.host == "storage.example"]
+    assert [r.content for r in uploads] == [b"ZIP", b"ZIP"]
     assert SIGNED not in caplog.text and TOKEN not in caplog.text
     logging.getLogger("application").warning("Logging still works after upload")
     assert "Logging still works after upload" in caplog.text
