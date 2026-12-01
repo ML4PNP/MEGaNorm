@@ -18,7 +18,12 @@ from .datasets import _path
 from ._metadata import normalize_ids
 from ._pcntoolkit import extract_test_outputs, prepare_data
 from .results import FeatureDataset, NormativeResults, PredictionResults
-from ._provenance import compatible_recipes, _FitProvenance
+from ._provenance import (
+    require_compatible_recipes,
+    validate_model_values,
+    _FitProvenance,
+    _PipelineContract,
+)
 from meganorm.sharing.versions import capture_runtime_versions
 
 _LOG = logging.getLogger("meganorm.API.modeling")
@@ -150,12 +155,25 @@ class NormativeModel:
         The original model keeps local resource bindings for local reuse. These
         bindings are excluded from its portable recipe and must be rebound when
         processing raw recordings with a loaded bundle on another machine.
+        Pipeline checks the retained scientific recipe, profiles, resources and
+        model-input units automatically. Local output settings may be changed;
+        changing scientific settings makes the Config incompatible for replay.
         """
         if self._provenance is None:
             raise RuntimeError(
                 "This model has no captured pipeline Config; fit a Pipeline FeatureDataset first."
             )
-        return self._provenance.config
+        fitted = json.loads(self._fit_contract)
+        config = self._provenance.config
+        config._pipeline_contract = _PipelineContract(
+            self.recipe,
+            tuple(fitted["covariates"]),
+            tuple(fitted["responses"]),
+            tuple(fitted["batch_effects"]),
+            fitted["participant_id"],
+            tuple(self._units.items()),
+        )
+        return config
 
     def _normalize(self, data, responses):
         if isinstance(data, FeatureDataset):
@@ -243,14 +261,11 @@ class NormativeModel:
         if test_data is not None and (
             provenance is not None or test_provenance is not None
         ):
-            if (
-                provenance is None
-                or test_provenance is None
-                or not compatible_recipes(provenance.recipe, test_provenance.recipe)
-            ):
+            if provenance is None or test_provenance is None:
                 raise ValueError(
                     "Training and held-out data require compatible pipeline provenance and recipes."
                 )
+            require_compatible_recipes(provenance.recipe, test_provenance.recipe)
             if provenance.overlaps(test_provenance):
                 raise ValueError(
                     "Training and test participant IDs overlap in local pipeline provenance."
@@ -520,10 +535,7 @@ class NormativeModel:
                 raise ValueError(
                     "Prediction requires a FeatureDataset with pipeline provenance."
                 )
-            if not compatible_recipes(self.recipe, data.recipe):
-                raise ValueError(
-                    "Prediction requires a compatible pipeline recipe and input profiles."
-                )
+            require_compatible_recipes(self.recipe, data.recipe)
             identity = (
                 [self.participant_id]
                 if self.participant_id in data.data.columns
@@ -541,26 +553,8 @@ class NormativeModel:
         frame = normalize_ids(
             data.data if isinstance(data, FeatureDataset) else data, self.participant_id
         )
-        if (
-            frame.empty
-            or not frame.columns.is_unique
-            or not set(required) <= set(frame)
-        ):
-            raise ValueError(
-                "Supply unique columns and all covariates, batch labels and measured responses."
-            )
+        validate_model_values(frame, (*self.covariates, *responses), self.batch_effects)
         frame = frame[required].copy()
-        for column in (*self.covariates, *responses):
-            series = frame[column]
-            if (
-                not pd.api.types.is_numeric_dtype(series)
-                or pd.api.types.is_bool_dtype(series)
-                or pd.api.types.is_complex_dtype(series)
-                or not np.isfinite(series.to_numpy(dtype=float, na_value=np.nan)).all()
-            ):
-                raise ValueError(
-                    "Covariates and responses must contain finite real numbers."
-                )
         for name, labels in self._backend.unique_batch_effects.items():
             if (
                 frame[name].isna().any()

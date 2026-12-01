@@ -14,6 +14,7 @@ from typing import Union
 from typing import ClassVar
 from mne.io.artemis123.utils import _read_pos
 from pydantic import (
+    PrivateAttr,
     BaseModel,
     Field,
     PositiveInt,
@@ -292,6 +293,14 @@ class Config(BaseModel):
     )
 
     model_config = {"extra": "forbid"}
+
+    # Immutable model expectations, excluded from settings and worker JSON.
+    _pipeline_contract: object = PrivateAttr(default=None)
+
+    def _validated_copy(self):
+        config = type(self).model_validate(self.model_dump())
+        config._pipeline_contract = self._pipeline_contract
+        return config
 
     which_meg_session: int = 0  # the first session
 
@@ -870,7 +879,11 @@ class Config(BaseModel):
     @model_validator(mode="after")
     def pacellation_checker(self, info: ValidationInfo):
         portable = bool(info.context and info.context.get("unbound_pipeline_resources"))
-        if not portable and not self.parcellation_parc and not self.parcellation_annot_fname:
+        if (
+            not portable
+            and not self.parcellation_parc
+            and not self.parcellation_annot_fname
+        ):
             raise ValueError(
                 "Parcellation should be passed. Otherwise pass a custom parcellation file (.annot)"
             )
@@ -879,7 +892,11 @@ class Config(BaseModel):
     @model_validator(mode="after")
     def mri_template_check(self, info: ValidationInfo):
         portable = bool(info.context and info.context.get("unbound_pipeline_resources"))
-        if not portable and self.apply_mri_template and not self.freesurfer_template_path:
+        if (
+            not portable
+            and self.apply_mri_template
+            and not self.freesurfer_template_path
+        ):
             err_msg = (
                 "In order to apply template MRI for source localization, a path to already freesurfer-preprocessed"
                 "derivatives is necessary"

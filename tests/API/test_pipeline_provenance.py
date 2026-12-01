@@ -516,35 +516,306 @@ def test_fitted_model_preserves_private_observed_roles(tmp_path, cohorts):
     assert model._fit_provenance.roles == roles
 
 
-def test_two_dataset_pipeline_model_export_load_and_predict(tmp_path, cohorts):
-    import numpy as np
+@pytest.fixture(scope="module")
+def replay_model(tmp_path_factory):
+    from pcntoolkit import HBR
+    from meganorm.API import pipeline
 
-    for cohort in cohorts:
+    root = tmp_path_factory.mktemp("replay-reference")
+    datasets = [
+        dataset(root, "one", site="site_a"),
+        dataset(root, "two", site="site_b"),
+    ]
+    for cohort in datasets:
         cohort.units = {"age": "years"}
-    features = Pipeline(
-        config=Config(), output_dir=tmp_path / "features", progress=False
-    ).run(cohorts)
-    model, _ = fit_model(tmp_path, features)
-    assert features.units["age"] == model.units["age"] == "years"
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(pipeline, "process_participant", worker)
+        features = Pipeline(
+            config=Config(), output_dir=root / "features", progress=False
+        ).run(datasets)
+    model = NormativeModel(
+        estimator=HBR(cores=1, chains=2, draws=20, tune=20, progressbar=False),
+        covariates=["age"],
+        batch_effects=["sex", "site"],
+        output_dir=root / "model",
+        save_plots=False,
+        save_models=False,
+        evaluate=False,
+    )
+    model.fit(features, responses=[FEATURE], train_fraction=None)
     bundle = Share.export(
         model,
-        output_dir=tmp_path / "bundle",
-        model_id="test/pipeline",
+        output_dir=root / "bundle",
+        model_id="test/replay",
         version="0.1.0",
         metadata=dict(
-            title="Synthetic reference",
+            title="Synthetic replay",
             description="Test",
             authors=["Test group"],
             license="CC-BY-4.0",
         ),
         metadata_reviewed=True,
     )
+    return model, bundle
+
+
+def test_original_and_loaded_configs_replay_multiple_cohorts(
+    tmp_path, cohorts, replay_model
+):
+    import copy
+    import numpy as np
+
+    original, bundle = replay_model
     loaded = Share.load(bundle)
+    before = bundle.path.read_bytes()
+    for cohort in cohorts:
+        cohort.units = {"age": "years"}
+        cohort.device = None
+    results = []
+    for i, config in enumerate(
+        [copy.deepcopy(original.config), loaded.config.model_copy(deep=True)]
+    ):
+        assert "_pipeline_contract" not in config.model_dump()
+        assert "_pipeline_contract" not in config.model_dump_json()
+        result = Pipeline(
+            config=config, output_dir=tmp_path / f"replayed_{i}", progress=False
+        ).run(cohorts)
+        assert result.data.groupby("dataset").size().to_dict() == {"one": 12, "two": 12}
+        results.append(result)
+    pd.testing.assert_frame_equal(results[0].data, results[1].data)
     np.testing.assert_allclose(
-        loaded.predict(features).z_scores,
-        model.predict(features).z_scores,
+        original.predict(results[0]).z_scores,
+        loaded.predict(results[1]).z_scores,
         rtol=1e-6,
         atol=1e-8,
     )
-    assert loaded.recipe == model.recipe
-    assert loaded.manifest.responses[0].unit == "1"
+    subset = Pipeline(
+        config=loaded.config, output_dir=tmp_path / "subset", progress=False
+    ).run(cohorts[1])
+    assert len(subset.data) == 12
+    assert bundle.path.read_bytes() == before
+    assert original.recipe == loaded.recipe
+
+
+@pytest.mark.parametrize(
+    "problem,match",
+    [
+        ("science", "config.cutoffFreqLow"),
+        ("runtime", "runtime.numpy"),
+        ("units", "units"),
+        ("profile", "line_freq"),
+        ("covariate", "finite real"),
+    ],
+)
+def test_replay_preflight_rejects_all_cohorts_before_touching_outputs(
+    tmp_path,
+    cohorts,
+    replay_model,
+    monkeypatch,
+    problem,
+    match,
+):
+    from meganorm.API import pipeline, _provenance
+
+    config = replay_model[0].config
+    for cohort in cohorts:
+        cohort.units = {"age": "years"}
+    if problem == "science":
+        config.cutoffFreqLow = 2
+    elif problem == "runtime":
+        runtime = _provenance._runtime()
+        monkeypatch.setattr(
+            _provenance, "_runtime", lambda: {**runtime, "numpy": "0.0.0"}
+        )
+    elif problem == "units":
+        cohorts[1].units = {}
+    elif problem == "profile":
+        cohorts[1].line_freq = 60
+    else:
+        path = cohorts[1].root / "participants.tsv"
+        frame = pd.read_csv(path, sep="\t", dtype={"participant_id": str})
+        frame["age"] = "not_numeric"
+        frame.to_csv(path, sep="\t", index=False)
+    output = tmp_path / "out"
+    sentinel = output / "Features" / "all_features.csv"
+    sentinel.parent.mkdir(parents=True)
+    sentinel.write_text("previous results")
+    monkeypatch.setattr(
+        pipeline,
+        "process_participant",
+        lambda *a, **k: pytest.fail("Worker called before preflight"),
+    )
+    with pytest.raises(ValueError, match=match):
+        Pipeline(
+            config=config, output_dir=output, on_error="continue", progress=False
+        ).run(cohorts)
+    assert sentinel.read_text() == "previous results"
+    assert list(output.iterdir()) == [sentinel.parent]
+
+
+def test_pipeline_revalidation_preserves_config_contract(
+    tmp_path, cohorts, replay_model
+):
+    runner = Pipeline(
+        config=replay_model[0].config, output_dir=tmp_path / "out", progress=False
+    )
+    runner.config = Config(cutoffFreqLow=2)
+    with pytest.raises(ValueError, match="config.cutoffFreqLow"):
+        runner.run(cohorts)
+    assert not runner.output_dir.exists()
+
+
+def test_replay_rejects_late_schema_with_failure_reports(
+    tmp_path, cohorts, replay_model, monkeypatch
+):
+    from meganorm.API import pipeline
+
+    for cohort in cohorts:
+        cohort.units = {"age": "years"}
+    for multiple in (False, True):
+
+        def inconsistent(info, **kwargs):
+            worker(info, **kwargs)
+            if (
+                info["dataset"] == "two"
+                if multiple
+                else kwargs["participant_id"] == "001"
+            ):
+                path = kwargs["temp_dir"] / f"{kwargs['participant_id']}.csv"
+                path.write_text(path.read_text().replace(FEATURE, "Offset____MEG001"))
+
+        monkeypatch.setattr(pipeline, "process_participant", inconsistent)
+        output = tmp_path / ("multiple" if multiple else "single")
+        with pytest.raises(ValueError, match="feature schema|feature columns"):
+            Pipeline(
+                config=replay_model[0].config,
+                output_dir=output,
+                progress=False,
+                on_error="continue",
+            ).run(cohorts if multiple else cohorts[0])
+        summary = json.loads((output / "run_summary.json").read_text())
+        processing = pd.read_csv(output / "processing.csv")
+        assert summary["collected"] == summary["succeeded"] == 0
+        assert summary["status"] == "rejected"
+        assert not processing.status.isin(["success", "partial"]).any()
+
+
+def test_replay_allows_new_sites_but_prediction_still_requires_calibration(
+    tmp_path, cohorts, replay_model
+):
+    for cohort in cohorts:
+        cohort.units = {"age": "years"}
+        path = cohort.root / "participants.tsv"
+        frame = pd.read_csv(path, sep="\t", dtype={"participant_id": str})
+        frame["site"] = "new_site"
+        frame.to_csv(path, sep="\t", index=False)
+    model = replay_model[0]
+    result = Pipeline(
+        config=model.config, output_dir=tmp_path / "out", progress=False
+    ).run(cohorts)
+    assert set(result.data.site) == {"new_site"}
+    with pytest.raises(ValueError, match="Unknown batch"):
+        model.predict(result)
+
+
+def test_source_replay_verifies_bindings_and_isolates_template_derivatives(
+    tmp_path, cohorts, monkeypatch
+):
+    import shutil
+    from meganorm.API import pipeline
+
+    template = tmp_path / "reference_template"
+    template.mkdir()
+    (template / "template.dat").write_bytes(b"public template fixture")
+    atlas = tmp_path / "reference.annot"
+    atlas.write_bytes(b"public atlas fixture")
+    config = Config(
+        apply_source_localization=True,
+        apply_mri_template=True,
+        freesurfer_template_path=str(template),
+        parcellation_parc=None,
+        parcellation_annot_fname=atlas,
+    )
+    features = Pipeline(
+        config=config, output_dir=tmp_path / "reference", progress=False
+    ).run(cohorts)
+    model, _ = fit_model(tmp_path, features)
+    bundle = Share.export(
+        model,
+        output_dir=tmp_path / "bundle",
+        model_id="test/source",
+        version="0.1.0",
+        metadata=dict(
+            title="Synthetic source",
+            description="Test",
+            authors=["Test group"],
+            license="CC-BY-4.0",
+        ),
+        metadata_reviewed=True,
+        resources={
+            key: dict(identifier=key, version="1", citations=[])
+            for key in model.recipe.to_dict()["resources"]
+        },
+    )
+    loaded = Share.load(bundle)
+    local_template = tmp_path / "local_template"
+    shutil.copytree(template, local_template)
+    local_atlas = tmp_path / "local.annot"
+    shutil.copyfile(atlas, local_atlas)
+    config = loaded.config
+    config.freesurfer_template_path = str(local_template)
+    config.parcellation_annot_fname = local_atlas
+    config.freesurfer_home = "/local/freesurfer"
+    config.freesurfer_license = "/local/license.txt"
+    worker_paths = set()
+
+    def source_worker(info, **kwargs):
+        actual = Path(Config.load(str(kwargs["config_path"])).freesurfer_template_path)
+        assert actual not in {template, local_template}
+        (actual / f"{kwargs['participant_id']}_derived.txt").write_text(
+            "local derivative"
+        )
+        worker_paths.add(actual)
+        worker(info, **kwargs)
+
+    monkeypatch.setattr(pipeline, "process_participant", source_worker)
+    result = Pipeline(
+        config=config, output_dir=tmp_path / "replay", progress=False
+    ).run(cohorts)
+    assert len(result.data) == 24 and len(worker_paths) == 2
+    assert [p.name for p in template.iterdir()] == ["template.dat"]
+    assert [p.name for p in local_template.iterdir()] == ["template.dat"]
+    assert result.recipe == loaded.recipe
+    assert loaded.config.freesurfer_template_path is None
+    assert Share.validate(bundle).valid
+    monkeypatch.setattr(
+        pipeline,
+        "process_participant",
+        lambda *a, **k: pytest.fail("Invalid resource reached worker"),
+    )
+    for issue in ("content", "missing", "symlink"):
+        if issue == "content":
+            local_atlas.write_bytes(b"wrong")
+        elif issue == "missing":
+            local_atlas.unlink()
+        else:
+            local_atlas.symlink_to(atlas)
+        output = tmp_path / f"reject_{issue}"
+        with pytest.raises(ValueError, match="resources"):
+            Pipeline(
+                config=config.model_copy(deep=True), output_dir=output, progress=False
+            ).run(cohorts)
+        assert not output.exists()
+    local_atlas.unlink()
+    shutil.copyfile(atlas, local_atlas)
+
+    def changing_resource(info, **kwargs):
+        source_worker(info, **kwargs)
+        local_atlas.write_bytes(b"changed during processing")
+
+    monkeypatch.setattr(pipeline, "process_participant", changing_resource)
+    output = tmp_path / "changed_during_run"
+    with pytest.raises(ValueError, match="resources"):
+        Pipeline(config=config, output_dir=output, progress=False).run(cohorts)
+    summary = json.loads((output / "run_summary.json").read_text())
+    assert summary["collected"] == 0 and summary["status"] == "rejected"

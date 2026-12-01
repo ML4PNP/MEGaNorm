@@ -16,7 +16,12 @@ from ._metadata import attach_metadata
 from ._processing import process_participant, process_erp_participant
 from .results import FeatureDataset
 from ._reporting import serialize_manifest, processing_row, build_run_report
-from ._provenance import capture_provenance, finish_provenance
+from ._provenance import (
+    capture_provenance,
+    finish_provenance,
+    _PipelineCompatibilityError,
+    _resource_identity,
+)
 
 _LOG = logging.getLogger("meganorm.API.pipeline")
 
@@ -72,10 +77,12 @@ class Pipeline:
     ):
         if not isinstance(config, Config):
             raise TypeError("config must be an existing MEGaNorm Config.")
-        Config.model_validate(config.model_dump())
         if on_error not in {"raise", "continue"}:
             raise ValueError("on_error must be 'raise' or 'continue'.")
-        self.config = config.model_copy(deep=True)
+        self.config = config._validated_copy()
+        self._contract = self.config._pipeline_contract
+        if self._contract is not None:
+            self._contract.validate_settings(self.config)
         self.output_dir = _path(output_dir)
         self.on_error, self.progress = on_error, progress
 
@@ -158,7 +165,7 @@ class Pipeline:
             if self.config.apply_source_localization and self.config.apply_mri_template:
                 template = self.config.freesurfer_template_path
 
-                if not template or not Path(template).exists():
+                if not template or not Path(template).is_dir():
                     raise FileNotFoundError(
                         "Source localization requires a valid "
                         "freesurfer_template_path."
@@ -267,7 +274,11 @@ class Pipeline:
 
     def run(self, dataset: Dataset | Sequence[Dataset]) -> FeatureDataset:
         """Process one or several datasets, returning a FeatureDataset."""
-        self.config = Config.model_validate(self.config.model_dump())
+        self._last_report = None
+        self.config = self.config._validated_copy()
+        self.config._pipeline_contract = self._contract
+        if self._contract is not None:
+            self._contract.validate_settings(self.config)
         datasets = [dataset] if isinstance(dataset, Dataset) else list(dataset)
         if not datasets or not all(isinstance(d, Dataset) for d in datasets):
             raise ValueError(
@@ -279,11 +290,109 @@ class Pipeline:
         if len(datasets) > 1:
             from ._cohorts import run_cohorts
 
-            return run_cohorts(self, datasets)
+            try:
+                result = run_cohorts(self, datasets)
+                if self._contract is not None:
+                    self._contract.validate_result(result)
+                return result
+            except (_PipelineCompatibilityError, _FeatureSchemaError) as error:
+                if self._contract is not None:
+                    self._reject_report(error)
+                raise
         manifest = pd.concat([d.discover() for d in datasets], ignore_index=True)
         return self._run_single(datasets, manifest)
 
+    def _snapshot(self, datasets, manifest):
+        snapshot = capture_provenance(
+            self.config, datasets, pd.DataFrame(), (), manifest=manifest
+        )
+        if self._contract is not None:
+            self._contract.preflight(snapshot, datasets, manifest)
+        return snapshot
+
+    def _reject_report(self, error):
+        if self._last_report is None:
+            return
+        processing, summary, manifest, paths, root = self._last_report
+        processing, summary = processing.copy(), copy.deepcopy(summary)
+        if "status" in processing:
+            rejected = processing.status.isin(["success", "partial"])
+            processing.loc[rejected, "status"] = "failed"
+            processing.loc[rejected, "error_type"] = type(error).__name__
+            processing.loc[rejected, "error_message"] = str(error)
+        counts = dict(
+            succeeded=0,
+            partial=0,
+            collected=0,
+            matched_demographics=0,
+            status="rejected",
+        )
+        summary.update(
+            **counts,
+            failed=(
+                int(processing.status.eq("failed").sum())
+                if "status" in processing
+                else 0
+            ),
+        )
+        for name, detail in summary.get("datasets", {}).items():
+            rows = (
+                processing.loc[processing.dataset == name]
+                if "dataset" in processing
+                else processing
+            )
+            if len(rows):
+                detail.update(**counts, failed=int(rows.status.eq("failed").sum()))
+        processing.to_csv(paths["processing"])
+        paths["summary"].write_text(json.dumps(summary, indent=2), encoding="utf-8")
+        self._last_report = processing, summary, manifest, paths, root
+
+    def _worker_config_path(self, config_path):
+        """Prepare mutable template derivatives outside verified shared inputs.
+
+        A private working copy per dataset also isolates duplicate local subject
+        IDs across cohorts. Provenance retains the verified input resource.
+        """
+        if self._contract is None or not (
+            self.config.apply_source_localization and self.config.apply_mri_template
+        ):
+            return config_path
+        expected = self._contract.recipe.to_dict()["resources"][
+            "freesurfer_template_path"
+        ]
+        source = Path(self.config.freesurfer_template_path)
+        target = self.output_dir / "Features" / "resources" / "template"
+        try:
+            shutil.copytree(source, target)
+        except OSError as error:
+            raise _PipelineCompatibilityError(
+                "Could not create the local template working copy; check disk space and permissions."
+            ) from error
+        if (
+            _resource_identity(target) != expected
+            or _resource_identity(source) != expected
+        ):
+            raise _PipelineCompatibilityError(
+                "Template resource changed while creating its local working copy."
+            )
+        config = self.config.model_copy(deep=True)
+        config.freesurfer_template_path = str(target)
+        path = target.parent / "worker_config.json"
+        config.save(str(path))
+        return path
+
     def _run_single(self, datasets, manifest):
+        try:
+            result = self._execute_single(datasets, manifest)
+            if self._contract is not None:
+                self._contract.validate_result(result)
+            return result
+        except (_PipelineCompatibilityError, _FeatureSchemaError) as error:
+            if self._contract is not None:
+                self._reject_report(error)
+            raise
+
+    def _execute_single(self, datasets, manifest):
         """Execute a captured discovery manifest without re-discovering inputs."""
         self._last_report = None
         if manifest.participant_id.duplicated().any():
@@ -292,18 +401,14 @@ class Pipeline:
             )
         if self.config.analysis_type == "erp":
             self._preflight_erp(datasets, manifest)
-            snapshot = capture_provenance(
-                self.config, datasets, pd.DataFrame(), (), manifest=manifest
-            )
+            snapshot = self._snapshot(datasets, manifest)
             result = self._run_erp(datasets, manifest)
             result._provenance = finish_provenance(
                 snapshot, result.data, result.feature_names
             )
             return result
         counts = self._preflight(datasets, manifest)
-        snapshot = capture_provenance(
-            self.config, datasets, pd.DataFrame(), (), manifest=manifest
-        )
+        snapshot = self._snapshot(datasets, manifest)
         self._reset_outputs(datasets, manifest)
         root = self.output_dir
         temp = root / "Features" / "temp"
@@ -351,6 +456,7 @@ class Pipeline:
         if self.progress:
             _LOG.info("Found %d participants", len(manifest))
         try:
+            worker_config_path = self._worker_config_path(config_path)
             for info in manifest.to_dict("records"):
                 participant = info["participant_id"]
                 path = temp / f"{participant}.csv"
@@ -376,7 +482,7 @@ class Pipeline:
                     process_participant(
                         info,
                         participant_id=participant,
-                        config_path=config_path,
+                        config_path=worker_config_path,
                         temp_dir=temp,
                     )
                     header = pd.read_csv(path, nrows=0)
@@ -401,6 +507,8 @@ class Pipeline:
                         raise _FeatureSchemaError(
                             f"Inconsistent extracted feature columns for {participant}."
                         )
+                    if self._contract is not None:
+                        self._contract.validate_features(frame, names)
                     feature_names = names
                     row["status"] = "success"
                     successful[participant] = info
@@ -411,7 +519,7 @@ class Pipeline:
                         error_message=str(error),
                     )
                     if self.on_error == "raise" or isinstance(
-                        error, _FeatureSchemaError
+                        error, (_FeatureSchemaError, _PipelineCompatibilityError)
                     ):
                         raise
                 finally:
@@ -657,6 +765,8 @@ class Pipeline:
                         raise ValueError(
                             "ERP completion status disagrees with feature values."
                         )
+                    if self._contract is not None:
+                        self._contract.validate_features(frame, schema)
                     qc = pd.read_csv(
                         directory / "qc.csv",
                         dtype={"subject": str},
@@ -684,7 +794,7 @@ class Pipeline:
                         error_message=str(error),
                     )
                     if self.on_error == "raise" or isinstance(
-                        error, _FeatureSchemaError
+                        error, (_FeatureSchemaError, _PipelineCompatibilityError)
                     ):
                         raise
                 except BaseException as error:

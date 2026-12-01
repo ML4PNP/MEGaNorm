@@ -1,10 +1,10 @@
 Pipeline provenance
 ===================
 
-Stage 1 of the pipeline-sharing refactor captures scientific provenance and
-retains the fitted state on ``NormativeModel``. The existing ``fit`` method
-still returns ``NormativeResults``. Processing uses the ordinary ``Pipeline``
-for every dataset; there is no extraction API on ``Share``.
+Pipeline captures scientific provenance and retains it on the fitted
+``NormativeModel``. The ``fit`` method returns ``NormativeResults``. Processing
+uses the ordinary ``Pipeline`` for every dataset. See :doc:`model_sharing` for
+local model export, loading and reuse.
 
 Two cohorts through one fit
 ---------------------------
@@ -61,9 +61,10 @@ are captured before processing, so editing the original objects cannot change
 later participants or cohorts in that run.
 Local output flags and installation paths are excluded; shared atlases and
 templates are represented by content digests rather than filesystem paths.
-Missing, changing or symlinked resources are marked unverified, without blocking
-an otherwise supported local processing operation. They cannot establish a
-portable sharing contract. Subject anatomy and recording-specific resources
+For an independently constructed Config, missing, changing or symlinked resources
+are marked unverified without blocking an otherwise supported local processing
+operation. They cannot establish a portable sharing contract. A Config obtained
+from a fitted model rejects incompatible resources before replay. Subject anatomy and recording-specific resources
 remain local inputs.
 
 Private consistency checks detect changed selected model columns and known
@@ -95,22 +96,28 @@ Combined ERP runs also retain QC, schema, dataset settings and optional report
 paths. Child runs live inside the managed ``Features/cohorts`` directory; an
 unrelated ``datasets`` directory is never a cleanup target.
 
-Implemented and planned
------------------------
+Replay a captured recipe
+------------------------
 
-Stage 1 implements provenance capture, multi-dataset identity/reporting and the
-fitted model lifecycle. It does not implement the replacement bundle, fetched
-``NormativeModel`` reconstruction, or public ``NormativeModel.calibrate/extend``
-methods. Those follow in the approved later stages.
+Pass ``config=model.config`` or ``config=loaded_model.config`` to the ordinary
+Pipeline. Both carry the same private immutable validation metadata, without
+posterior or participant state. It survives supported Config copies and internal
+Pipeline validation. It is not part of settings JSON; obtain it from the model.
 
-The previous experimental exporter explicitly refuses newly provenance-bearing
-fits, including their native backend, rather than silently dropping the recipe.
-The older model-only machinery is retained temporarily until its replacement
-stage; it is not the full pipeline-sharing workflow.
+Pipeline checks all cohorts before clearing outputs or starting workers. It
+requires the captured scientific settings, runtime, supported input profiles,
+resource identities and declared model-input units. Extraction-derived inputs
+are checked after processing. New site/group labels can be extracted, while
+direct prediction requires groups represented in the fitted model.
 
-Native feasibility checks with PCNToolkit 1.4.0 verified ordinary HBR with age,
-sex and site on two synthetic cohorts. Parent, transferred and extended states
-reloaded with matching predictions and z-scores. Calibration retained input
-scalers; extension refitted them and retained old/new site support. This is a
-small backend experiment, not validation of a production exporter, a real MEG
-dataset or scientific model quality.
+Local output settings and installation/resource paths may be changed. Required
+resources must retain identical content. Source-template derivatives are written
+to verified working copies, one per dataset, rather than into the input template.
+Allow disk space for these copies. Changes to reference inputs during processing
+invalidate the run.
+
+Scientific contract failures always raise, including with ``on_error="continue"``.
+When detected after processing starts, diagnostic reports mark the run rejected
+and report zero usable collected rows. Ordinary recording failures retain the
+existing reporting behavior. A successful FeatureDataset captures the actual
+local run; model prediction checks its provenance again.

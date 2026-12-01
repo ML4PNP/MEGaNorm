@@ -13,6 +13,7 @@ import logging
 from pathlib import Path
 import platform
 
+import numpy as np
 import pandas as pd
 
 from meganorm._version import __version__
@@ -315,8 +316,7 @@ class _FitProvenance:
         return "<private fit provenance>"
 
 
-def capture_provenance(config, datasets, data, feature_names, *, manifest=None):
-    """Capture scientific definitions separately from local consistency state."""
+def _scientific_config(config):
     _check_fields(
         type(config).model_fields,
         _SCIENTIFIC | _LOCAL_OUTPUT | _INSTALLATION | _RESOURCES,
@@ -331,6 +331,13 @@ def capture_provenance(config, datasets, data, feature_names, *, manifest=None):
         scientific["erp"] = {key: erp[key] for key in sorted(_ERP_SCIENTIFIC)}
     for ratio in scientific["power_band_ratios_list"]:
         _check_fields(ratio, {"numerator", "denominator"})
+    return scientific
+
+
+def capture_provenance(config, datasets, data, feature_names, *, manifest=None):
+    """Capture scientific definitions separately from local consistency state."""
+    local = config.model_dump(mode="json")
+    scientific = _scientific_config(config)
     profiles, seen, bindings, row_profiles = [], {}, [], []
     for dataset in datasets:
         records = (
@@ -449,15 +456,154 @@ def finish_provenance(snapshot, data, feature_names):
     )
 
 
-def compatible_recipes(left, right):
-    """Require the same method/runtime/schema and supported acquisition profiles."""
-    a, b = left.to_dict(), right.to_dict()
-    ap = {
-        _canonical({k: v for k, v in item.items() if k != "id"})
-        for item in a.pop("input_profiles")
-    }
-    bp = {
-        _canonical({k: v for k, v in item.items() if k != "id"})
-        for item in b.pop("input_profiles")
-    }
-    return a == b and bp <= ap
+class _PipelineCompatibilityError(ValueError):
+    """A reference contract failure is fatal even when processing continues."""
+
+
+def _differences(expected, actual, prefix):
+    if isinstance(expected, dict) and isinstance(actual, dict):
+        result = []
+        for key in sorted(expected.keys() | actual.keys()):
+            label = f"{prefix}.{key}"
+            if key not in expected or key not in actual:
+                result.append(label + " (missing or unexpected)")
+            else:
+                result.extend(_differences(expected[key], actual[key], label))
+        return result
+    if expected == actual:
+        return []
+    if prefix.startswith("runtime."):
+        return [f"{prefix} (expected {expected!r}, found {actual!r})"]
+    return [prefix]
+
+
+def _reject_differences(differences):
+    if differences:
+        raise _PipelineCompatibilityError(
+            "Incompatible pipeline recipe: " + "; ".join(differences) + "."
+        )
+
+
+def require_compatible_recipes(expected, actual, *, features=True):
+    """One strict policy for replay, fit/test compatibility and prediction."""
+    a, b = expected.to_dict(), actual.to_dict()
+    profiles = [
+        {k: v for k, v in p.items() if k != "id"} for p in a.pop("input_profiles")
+    ]
+    local_profiles = b.pop("input_profiles")
+    if not features:
+        a.pop("feature_names")
+        b.pop("feature_names")
+    differences = _differences(a, b, "recipe")
+    differences = [d for d in differences if not d.startswith("recipe.runtime.")]
+    differences.extend(_differences(a["runtime"], b["runtime"], "runtime"))
+    for local in local_profiles:
+        candidate = {k: v for k, v in local.items() if k != "id"}
+        if candidate not in profiles:
+            options = [
+                _differences(p, candidate, f"input_profile[{local['id']}]")
+                for p in profiles
+            ]
+            differences.extend(min(options, key=len) if options else ["input_profiles"])
+    _reject_differences(differences)
+
+
+def validate_model_values(frame, numeric, categorical, *, required=None):
+    """Check selected measurements without changing rows or encoding categories."""
+    required = tuple(numeric) + tuple(categorical) if required is None else required
+    if frame.empty or not frame.columns.is_unique or not set(required) <= set(frame):
+        raise _PipelineCompatibilityError(
+            "Supply unique columns and all covariates, batch labels and measured responses."
+        )
+    for name in numeric:
+        series = frame[name]
+        if (
+            not pd.api.types.is_numeric_dtype(series)
+            or pd.api.types.is_bool_dtype(series)
+            or pd.api.types.is_complex_dtype(series)
+            or not np.isfinite(series.to_numpy(dtype=float, na_value=np.nan)).all()
+        ):
+            raise _PipelineCompatibilityError(
+                f"Model measurement {name!r} must contain finite real numbers."
+            )
+    for name in categorical:
+        if frame[name].isna().any() or frame[name].astype(str).str.strip().eq("").any():
+            raise _PipelineCompatibilityError(
+                f"Model batch labels {name!r} must be nonempty."
+            )
+
+
+@dataclass(frozen=True, repr=False)
+class _PipelineContract:
+    """Model expectations only: no posterior, paths or participant records."""
+
+    recipe: PipelineRecipe
+    covariates: tuple
+    responses: tuple
+    batch_effects: tuple
+    participant_id: str
+    units: tuple
+
+    def validate_settings(self, config):
+        expected = self.recipe.to_dict()
+        _reject_differences(
+            _differences(expected["config"], _scientific_config(config), "config")
+            + _differences(expected["runtime"], _runtime(), "runtime")
+        )
+
+    def _check_units(self, units):
+        if units != dict(self.units):
+            raise _PipelineCompatibilityError(
+                "Dataset units must match the fitted measurement units: "
+                + ", ".join(
+                    name for name, value in self.units if units.get(name) != value
+                )
+                + "."
+            )
+
+    def preflight(self, snapshot, datasets, manifest):
+        from ._metadata import attach_metadata, normalize_ids
+
+        require_compatible_recipes(self.recipe, snapshot.recipe, features=False)
+        derived = set(self.recipe.to_dict()["feature_names"])
+        for dataset in datasets:
+            self._check_units(
+                {name: dataset.units.get(name) for name in self.covariates}
+            )
+            local = manifest.loc[manifest.dataset == dataset.name]
+            frame, _ = attach_metadata(
+                pd.DataFrame(index=local.participant_id), [dataset], local
+            )
+            frame = normalize_ids(frame, self.participant_id)
+            validate_model_values(
+                frame,
+                [name for name in self.covariates if name not in derived],
+                [name for name in self.batch_effects if name not in derived],
+            )
+
+    def validate_features(self, frame, names):
+        expected = self.recipe.to_dict()["feature_names"]
+        if tuple(names) != tuple(expected):
+            raise _PipelineCompatibilityError(
+                "Incompatible pipeline recipe: feature schema changed."
+            )
+        validate_model_values(
+            frame,
+            [name for name in (*self.covariates, *self.responses) if name in expected],
+            [name for name in self.batch_effects if name in expected],
+        )
+
+    def validate_result(self, result):
+        from ._metadata import normalize_ids
+
+        require_compatible_recipes(self.recipe, result.recipe)
+        self._check_units(result._provenance.units_for(self.covariates))
+        columns = [*self.covariates, *self.responses, *self.batch_effects]
+        if self.participant_id in result.data:
+            columns.append(self.participant_id)
+        result._provenance.validate(result.data, result.feature_names, columns)
+        validate_model_values(
+            normalize_ids(result.data, self.participant_id),
+            (*self.covariates, *self.responses),
+            self.batch_effects,
+        )

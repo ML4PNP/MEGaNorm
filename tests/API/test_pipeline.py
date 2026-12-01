@@ -886,3 +886,78 @@ def test_erp_rejects_unsupported_outputs_and_mutated_settings_before_writing(
     with pytest.raises(ValueError):
         runner.run(dataset)
     assert not (tmp_path / "out").exists()
+
+
+def test_model_config_replays_real_erp_and_rejects_changed_events(
+    tmp_path, erp_cohort, monkeypatch
+):
+    import mne
+    import numpy as np
+    from pcntoolkit import BLR
+    from meganorm.API import Pipeline, NormativeModel, Share, pipeline
+    from meganorm.utils.erp import ERPEventSpec
+
+    dataset, config = erp_cohort
+    path = dataset.root / "002" / "002_oddball_raw.fif"
+    raw = mne.io.read_raw_fif(path, preload=True, verbose=False)
+    raw._data[0] *= 1.3
+    raw.save(path, overwrite=True, verbose=False)
+    original = Pipeline(
+        config=config, output_dir=tmp_path / "reference", progress=False
+    ).run(dataset)
+    response = next(
+        name for name in original.feature_names if name.startswith("ERP__a__")
+    )
+    model = NormativeModel(
+        estimator=BLR(),
+        covariates=["age"],
+        batch_effects=["site"],
+        input_scaler="none",
+        output_scaler="none",
+        output_dir=tmp_path / "model",
+        save_models=False,
+        save_plots=False,
+        evaluate=False,
+    )
+    model.fit(original, responses=[response], train_fraction=None)
+    bundle = Share.export(
+        model,
+        output_dir=tmp_path / "bundle",
+        model_id="test/erp",
+        version="0.1.0",
+        metadata=dict(
+            title="Synthetic ERP",
+            description="Test",
+            authors=["Test group"],
+            license="CC-BY-4.0",
+        ),
+        metadata_reviewed=True,
+    )
+    loaded = Share.load(bundle)
+    config = loaded.config
+    config.erp.save_report = False
+    replay = Pipeline(
+        config=config, output_dir=tmp_path / "replay", progress=False
+    ).run(dataset)
+    np.testing.assert_allclose(
+        original.data[list(original.feature_names)],
+        replay.data[list(replay.feature_names)],
+        rtol=1e-10,
+        atol=1e-12,
+        equal_nan=True,
+    )
+    assert replay.processing.status.tolist() == ["success", "partial", "failed"]
+    assert replay.recipe == loaded.recipe
+    dataset.erp_events = ERPEventSpec(
+        mode="stim", stim_channel="STI", event_id={"a": 11, "b": 12}
+    )
+    monkeypatch.setattr(
+        pipeline,
+        "process_erp_participant",
+        lambda *a, **k: pytest.fail("Changed events reached worker"),
+    )
+    with pytest.raises(ValueError, match="erp_events"):
+        Pipeline(
+            config=loaded.config, output_dir=tmp_path / "mismatch", progress=False
+        ).run(dataset)
+    assert not (tmp_path / "mismatch").exists()

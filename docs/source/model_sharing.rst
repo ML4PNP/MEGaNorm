@@ -163,13 +163,13 @@ Predict through the same model API
 ----------------------------------
 
 Prepare independent evaluation recordings through the ordinary Pipeline using
-compatible scientific settings and acquisition profiles. Use sex/site categories
+the loaded model's Config. Use sex/site categories
 represented during training. Pass the returned FeatureDataset directly:
 
 .. code-block:: python
 
    evaluation_features = Pipeline(
-       config=config, output_dir="evaluation_features", on_error="continue",
+       config=loaded_model.config, output_dir="evaluation_features", on_error="continue",
    ).run([evaluation_a, evaluation_b])
 
    predictions = model.predict(evaluation_features)
@@ -182,6 +182,21 @@ must be present to compute z-scores. The method preserves participant order and
 returns predictions in the original response scale. It checks pipeline recipe,
 feature integrity and captured measurement units. It never refits the model.
 An optional new ``output_dir`` saves local prediction and z-score CSVs.
+
+The Config from either the original or loaded model privately retains the
+expected recipe, profiles, resource identities and model-input units. Pipeline
+checks every dataset before preprocessing or replacing existing outputs.
+Scientific settings and processing runtime must match; errors identify the
+affected fields. Local output settings may be adjusted.
+
+New site/group labels are allowed during extraction, while direct prediction
+requires categories represented in training. Contract mismatches are fatal even
+with ``on_error="continue"``. Ordinary recording failures remain visible in the
+processing report. Confirm that both intended cohorts contributed usable rows.
+
+Use ``model.config`` directly or copy it with ``model_copy(deep=True)``. A
+settings-only JSON file does not retain these automatic checks; obtain the
+Config from the fitted or loaded model.
 
 The local alpha format supports PCNToolkit 1.4.0 ordinary HBR with Normal or
 SHASHb likelihoods, scalar priors, linear effects with fixed slopes and optional
@@ -210,6 +225,28 @@ Keys must match the captured resources. Descriptors cannot replace their
 captured hashes. Resource bytes and local bindings are excluded. Export rejects
 missing, changed or unverifiable resources. A loaded ``model.config`` preserves
 scientific options with these paths unbound; bind the necessary local resources
-before raw-recording processing. Prediction from already compatible features
+before raw-recording processing:
+
+.. code-block:: python
+
+   local_config = loaded_model.config
+   local_config.freesurfer_template_path = "/local/resources/reference_template"
+   local_config.parcellation_annot_fname = "/local/resources/reference_atlas.annot"
+   local_config.freesurfer_home = "/local/installation/freesurfer"
+   local_config.freesurfer_license = "/local/installation/license.txt"
+
+   local_features = Pipeline(
+       config=local_config, output_dir="local_source_features", on_error="continue",
+   ).run([local_a, local_b])
+
+Set only the bindings required by that model and installation. Relocated
+resources must match the captured content. Template replay creates a verified
+working copy per dataset under its managed ``Features/resources`` directory.
+Template preparation and participant derivatives use that copy, leaving the
+verified input unchanged. Allow disk space for one template copy per dataset.
+Changes to the input resource during a run invalidate the result. Resource
+bindings remain explicit; they are not automatically discovered or downloaded.
+
+Prediction from already compatible features
 needs no producer resource folder. A loaded model can be re-exported locally
 with ``Share.export(loaded_model, output_dir=..., metadata_reviewed=True)``.

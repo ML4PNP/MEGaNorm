@@ -8,7 +8,7 @@ from urllib.parse import quote
 import pandas as pd
 
 from ._metadata import attach_metadata
-from ._provenance import capture_provenance, finish_provenance
+from ._provenance import finish_provenance
 from ._reporting import serialize_manifest
 from .results import FeatureDataset
 
@@ -51,14 +51,9 @@ def run_cohorts(pipeline, datasets):
         else:
             pipeline._preflight_erp([dataset], manifest)
         manifests.append(manifest)
-    snapshot = capture_provenance(
-        pipeline.config,
-        datasets,
-        pd.DataFrame(),
-        (),
-        manifest=pd.concat(manifests, ignore_index=True),
-    )
+    snapshot = pipeline._snapshot(datasets, pd.concat(manifests, ignore_index=True))
     config = snapshot.config
+    config._pipeline_contract = pipeline._contract
     if not is_erp:
         pipeline._reset_outputs(datasets, pd.concat(manifests, ignore_index=True))
     root.mkdir(parents=True, exist_ok=True)
@@ -137,7 +132,7 @@ def run_cohorts(pipeline, datasets):
 
     for position, dataset in enumerate(datasets):
         runner = Pipeline(
-            config=snapshot.config,
+            config=config.model_copy(deep=True),
             output_dir=root / "Features" / "cohorts" / f"dataset_{position + 1:03d}",
             on_error=pipeline.on_error,
             progress=pipeline.progress,
