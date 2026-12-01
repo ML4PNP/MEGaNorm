@@ -295,6 +295,10 @@ def export_model(
 
     if metadata_reviewed is not True:
         raise PrivacyError("Review public names and narrative metadata before export.")
+    if getattr(model, "_meganorm_pipeline_recipe", None) is not None:
+        raise NotImplementedError(
+            "Stage 2 pipeline bundle export is not implemented yet; the old exporter cannot discard a captured pipeline recipe."
+        )
     output = Path(output_dir)
     if output.exists() or output.is_symlink():
         raise VersionConflictError("Export destination already exists.")

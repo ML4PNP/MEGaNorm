@@ -117,6 +117,7 @@ Documentation
    :caption: User Guide
 
    getting_started
+   pipeline_provenance
    configuration
    erp_quickstart
    model_sharing

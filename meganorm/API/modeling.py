@@ -17,6 +17,7 @@ from .datasets import _path
 from ._metadata import normalize_ids
 from ._pcntoolkit import extract_test_outputs, prepare_data
 from .results import FeatureDataset, NormativeResults
+from ._provenance import compatible_recipes, _FitProvenance
 from meganorm.sharing.versions import capture_runtime_versions
 
 _LOG = logging.getLogger("meganorm.API.modeling")
@@ -122,6 +123,35 @@ class NormativeModel:
         )
         self.missing = missing
         self._fitted = False
+        self._backend = None
+        self._provenance = None
+        self._training_runtime = None
+        self._fit_contract = None
+        self._fit_provenance = None
+
+    @property
+    def is_fitted(self):
+        """Whether this MEGaNorm object owns a successfully fitted model."""
+        return self._fitted
+
+    @property
+    def recipe(self):
+        """Immutable pipeline recipe, or None for a local DataFrame fit."""
+        return self._provenance.recipe if self._provenance is not None else None
+
+    @property
+    def config(self):
+        """Return an independent local Config captured by the fitted pipeline.
+
+        The original model keeps local resource bindings for local reuse. These
+        bindings are excluded from its portable recipe and must be rebound when
+        loading a future pipeline bundle on another machine.
+        """
+        if self._provenance is None:
+            raise RuntimeError(
+                "This model has no captured pipeline Config; fit a Pipeline FeatureDataset first."
+            )
+        return self._provenance.config
 
     def _normalize(self, data, responses):
         if isinstance(data, FeatureDataset):
@@ -183,6 +213,38 @@ class NormativeModel:
             )
         if test_data is not None and train_fraction is not None:
             raise ValueError("Explicit test_data requires train_fraction=None.")
+        provenance = data._provenance if isinstance(data, FeatureDataset) else None
+        test_provenance = (
+            test_data._provenance if isinstance(test_data, FeatureDataset) else None
+        )
+        columns = [*self.covariates, *self.batch_effects, *responses]
+        for source, record in ((data, provenance), (test_data, test_provenance)):
+            if record is not None:
+                identity = (
+                    [self.participant_id]
+                    if self.participant_id in source.data.columns
+                    else []
+                )
+                record.validate(
+                    source.data, source.feature_names, [*columns, *identity]
+                )
+                if not set(responses) <= set(source.feature_names):
+                    raise ValueError("Responses must be extracted pipeline features.")
+        if test_data is not None and (
+            provenance is not None or test_provenance is not None
+        ):
+            if (
+                provenance is None
+                or test_provenance is None
+                or not compatible_recipes(provenance.recipe, test_provenance.recipe)
+            ):
+                raise ValueError(
+                    "Training and held-out data require compatible pipeline provenance and recipes."
+                )
+            if provenance.overlaps(test_provenance):
+                raise ValueError(
+                    "Training and test participant IDs overlap in local pipeline provenance."
+                )
         frame, excluded = self._normalize(data, responses)
         test_frame, test_excluded = (
             self._normalize(test_data, responses)
@@ -192,7 +254,18 @@ class NormativeModel:
         if test_frame is not None and (set(frame.index) | set(excluded)) & (
             set(test_frame.index) | set(test_excluded)
         ):
-            raise ValueError("Training and test participant IDs overlap.")
+            if provenance is None or test_provenance is None:
+                raise ValueError("Training and test participant IDs overlap.")
+            # Physical membership was checked above. Separate, verified cohorts
+            # may legitimately reuse local numbering; qualify before preparation.
+            from ._cohorts import _qualified
+
+            frame.index = frame.index.map(lambda value: _qualified("train", value))
+            test_frame.index = test_frame.index.map(
+                lambda value: _qualified("test", value)
+            )
+            excluded = [_qualified("train", value) for value in excluded]
+            test_excluded = [_qualified("test", value) for value in test_excluded]
         if not len(frame) or (test_frame is not None and not len(test_frame)):
             raise ValueError(
                 "Training and test cohorts must contain eligible participants."
@@ -354,6 +427,17 @@ class NormativeModel:
             if path.exists():
                 paths[folder] = path
         self._fitted = True
+        self._backend = model
+        if provenance is not None:
+            model._meganorm_pipeline_recipe = provenance.recipe
+        self._provenance = provenance
+        self._training_runtime = training_runtime
+        self._fit_contract = json.dumps(summary, sort_keys=True, allow_nan=False)
+        self._fit_provenance = _FitProvenance(
+            provenance,
+            test_provenance,
+            tuple((str(index), row.split) for index, row in participants.iterrows()),
+        )
         return NormativeResults(
             model,
             train,
@@ -367,4 +451,5 @@ class NormativeModel:
             paths,
             summary,
             training_runtime,
+            provenance,
         )

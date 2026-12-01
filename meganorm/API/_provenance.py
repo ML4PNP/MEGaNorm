@@ -1,0 +1,444 @@
+"""Portable scientific recipes and separate, private consistency records.
+
+This module captures provenance; it is not a bundle serializer or a privacy
+certification for user-supplied scientific labels. Publication validates and
+reviews the portable projection independently.
+"""
+
+from dataclasses import dataclass, field
+from hashlib import sha256
+from importlib import metadata
+import json
+import logging
+from pathlib import Path
+import platform
+
+import pandas as pd
+
+from meganorm._version import __version__
+from meganorm.utils.IO import Config, infer_device
+
+# Explicit coverage prevents future path/scientific fields being copied or lost.
+_LOCAL_OUTPUT = frozenset("""
+extra_metadata_columns save_segmented_data save_preprocessed_data
+take_screenshot_of_coregisteration bem_plot_orientations
+save_transformation_FIF_file save_source_localized_epochs save_psds
+specparam_res_save_path
+""".split())
+_INSTALLATION = frozenset({"freesurfer_home", "freesurfer_license"})
+_RESOURCES = frozenset({"freesurfer_template_path", "parcellation_annot_fname"})
+_SCIENTIFIC = frozenset("""
+which_meg_session which_layout analysis_type erp which_sensor
+drop_noisy_flat_channel remove_nonfinite_segment_threshold
+apply_ica_elbow_detection ica_n_component ica_max_iter ica_method
+cutoffFreqLow cutoffFreqHigh resampling_rate digital_filter notch_filter
+apply_oversampled_temporal_projection apply_Head_movement_correction
+Head_movement_limit_from_mean apply_chpi_filter muscle_activity_thr
+muscle_activity_min_length_good muscle_activity_filter_freq
+apply_environmental_noise_correction same_environmental_noise_removal
+ctf_gradient_comp_level apply_environmental_noise_ssp_with_eroom
+apply_environmental_noise_ica_with_ref_meg environmental_noise_ica_with_ref_meg_thr
+ica_if_reject_by_annotation environmental_noise_ica_with_ref_meg_method
+environmental_noise_ica_with_ref_meg_measure apply_ica auto_ica_corr_thr
+rereference_method bad_segment_removal_method mag_var_threshold
+grad_var_threshold eeg_var_threshold mag_flat_threshold grad_flat_threshold
+eeg_flat_threshold zscore_std_thresh segments_tmin segments_tmax
+segments_length segments_overlap autoreject_n_interpolates
+autoreject_consensus_percs autoreject_cv autoreject_thresh_method
+apply_source_localization apply_empty_room_recording apply_mri_QC
+apply_mri_template coregisteration_scale_mode force_new_watershed_bem gcaatlas
+SL_source_space SL_conductivity SL_inverse_operator bem_preflood_parameter_space
+bem_preflood bem_gcaatlas bem_max_erosion_pct bem_suspect_erosion_pct
+bem_max_fine_segmentation_iteration source_space_spacing
+source_space_spacing_number source_space_add_dist coregisteration_final_n_iterations
+coregisteration_final_nasion_weight covariance_method beamformer_pick_ori
+beamformer_weight_norm beamforme_depth inverse_regularization_value apply_morphing
+parcellation_parc parcellation_mode psd_method psd_n_overlap psd_n_fft psd_n_per_seg
+psd_parametrization_method psd_parametrization_freq_range_low
+psd_parametrization_freq_range_high psd_parametrization_peak_threshold
+psd_parametrization_peak_width_limits psd_parametrization_min_peak_height
+aperiodic_mode irasa_hset lowest_num_of_epochs freq_bands individualized_band_ranges
+power_band_ratios_list min_r_squared feature_categories random_state
+ica_l_freq ica_h_freq ica_resample_sfreq ica_mode ica_label_threshold
+""".split())
+_ERP_OUTPUT = frozenset({"save_evokeds", "save_report", "save_figures"})
+_ERP_SCIENTIFIC = frozenset(
+    {
+        "tmin",
+        "tmax",
+        "baseline",
+        "min_trials",
+        "bootstrap",
+        "bootstrap_n_repeats",
+        "components",
+    }
+)
+_COMPONENT_FIELDS = frozenset(
+    {
+        "conditions",
+        "channels",
+        "regions",
+        "window",
+        "polarity",
+        "metrics",
+        "sensor_type",
+    }
+)
+_EVENT_FIELDS = frozenset(
+    {
+        "mode",
+        "annotation_map",
+        "event_id",
+        "stim_channel",
+        "consecutive",
+        "shortest_event",
+        "min_duration",
+        "initial_event",
+    }
+)
+_MONTAGE_FIELDS = frozenset({"template", "exclude_channels", "supplied_kind"})
+_DATASET_OPTIONS = frozenset("""
+empty_room_path surfaces_dir event_file_path trans_path pos_path annotation_path
+layout_path empty_room_task empty_room_ending event_file_task event_file_ending
+event_of_interest pos_file_ending annotaion_task_name annotation_ending
+""".split())
+_INPUT_KINDS = {
+    "empty_room_path": "empty_room_recording",
+    "surfaces_dir": "subject_anatomy",
+    "event_file_path": "event_file",
+    "trans_path": "subject_transform",
+    "pos_path": "subject_positions",
+    "annotation_path": "recording_annotations",
+    "layout_path": "channel_layout",
+}
+
+
+def _canonical(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def _check_fields(actual, expected):
+    if set(actual) != set(expected):
+        raise ValueError(
+            "Unclassified configuration fields; update the provenance field policy."
+        )
+
+
+@dataclass(frozen=True)
+class PipelineRecipe:
+    """Immutable portable snapshot; ``to_dict`` returns an independent view."""
+
+    _json: str = field(repr=False)
+
+    @property
+    def sha256(self):
+        """Digest of scientific definitions and producer runtime, never rows."""
+        return sha256(self._json.encode()).hexdigest()
+
+    def to_dict(self):
+        """Return only portable settings, profiles, schemas and resource refs."""
+        return json.loads(self._json)
+
+    def __repr__(self):
+        return f"PipelineRecipe(sha256={self.sha256!r})"
+
+
+def _resource_identity(path):
+    """Hash referenced content, without exposing its root or following links."""
+    path = Path(path)
+    try:
+        if path.is_symlink() or any(
+            parent.is_symlink() for parent in path.absolute().parents
+        ):
+            raise ValueError
+        digest = sha256()
+        if path.is_file():
+            kind = "file"
+            with path.open("rb") as handle:
+                for block in iter(lambda: handle.read(1024 * 1024), b""):
+                    digest.update(block)
+        elif path.is_dir():
+            kind = "directory"
+            members = sorted(path.rglob("*"))
+            if any(member.is_symlink() for member in members):
+                raise ValueError
+            for member in members:
+                if member.is_dir():
+                    continue
+                if not member.is_file():
+                    raise ValueError
+                entry = _resource_identity(member)
+                if entry["sha256"] is None:
+                    raise ValueError
+                digest.update(
+                    _canonical(
+                        [member.relative_to(path).as_posix(), entry["sha256"]]
+                    ).encode()
+                    + b"\n"
+                )
+        else:
+            raise ValueError
+        return {"kind": kind, "sha256": digest.hexdigest(), "status": "captured"}
+    except (OSError, ValueError):
+        # Do not break an established local workflow for an unverifiable asset.
+        # A future portable exporter must reject an unresolved required resource.
+        return {"kind": "unresolved", "sha256": None, "status": "unverified"}
+
+
+def _profile(dataset):
+    if set(dataset.options) - _DATASET_OPTIONS:
+        raise ValueError(
+            "Unclassified dataset options; update the provenance field policy."
+        )
+    event = dataset.erp_events.model_dump(mode="json") if dataset.erp_events else None
+    montage = (
+        dataset.erp_montage.model_dump(mode="json") if dataset.erp_montage else None
+    )
+    if event is not None:
+        _check_fields(event, _EVENT_FIELDS)
+    if montage is not None:
+        _check_fields(montage, _MONTAGE_FIELDS)
+    return dict(
+        device=dataset.device,
+        line_freq=dataset.line_freq,
+        erp_events=event,
+        erp_montage=montage,
+        event_of_interest=dataset.options.get("event_of_interest"),
+        required_local_inputs=sorted(
+            kind
+            for key, kind in _INPUT_KINDS.items()
+            if dataset.options.get(key) is not None
+        ),
+    )
+
+
+def _runtime():
+    versions = {"meganorm": __version__, "python": platform.python_version()}
+    for name in (
+        "pcntoolkit",
+        "numpy",
+        "pandas",
+        "scipy",
+        "mne",
+        "specparam",
+        "pyrasa",
+        "pymc",
+        "autoreject",
+        "mne-icalabel",
+        "dipy",
+    ):
+        try:
+            versions[name] = metadata.version(name)
+        except metadata.PackageNotFoundError:
+            versions[name] = None
+    return versions
+
+
+def _column_digest(series):
+    ordered = series.sort_index()
+    return sha256(
+        pd.util.hash_pandas_object(ordered, index=True).to_numpy().tobytes()
+    ).hexdigest()
+
+
+@dataclass(frozen=True, repr=False)
+class _Provenance:
+    recipe: PipelineRecipe
+    _config_json: str
+    _columns: tuple
+    _feature_names: tuple
+    _dataset_profiles: tuple = ()
+    _dataset_roots: tuple = ()
+    _participant_keys: frozenset = frozenset()
+    _row_profiles: tuple = ()
+
+    def __repr__(self):
+        return "<private pipeline provenance>"
+
+    @property
+    def config(self):
+        """Independent local Config; private paths are not part of recipe."""
+        return Config.model_validate_json(self._config_json)
+
+    def validate(self, data, feature_names, columns):
+        if tuple(feature_names) != self._feature_names:
+            raise ValueError("Feature definitions changed since pipeline extraction.")
+        if not data.index.is_unique or not data.columns.is_unique:
+            raise ValueError("Pipeline data identity changed since extraction.")
+        stored = dict(self._columns)
+        for column in columns:
+            if column not in data or column not in stored or stored[column] is None:
+                raise ValueError("Model inputs lack verified pipeline provenance.")
+            if _column_digest(data[column]) != stored[column]:
+                raise ValueError(
+                    "Model inputs changed since pipeline extraction; rerun the pipeline or fit a plain DataFrame locally."
+                )
+
+    def overlaps(self, other):
+        """Detect known local participants independently of display ID format."""
+        return bool(self._participant_keys & other._participant_keys)
+
+
+def _participant_keys(data, roots):
+    roots = dict(roots)
+    keys = set()
+    for index, row in data.iterrows():
+        name = row.get("dataset", next(iter(roots)) if len(roots) == 1 else None)
+        if name in roots:
+            source_id = str(row.get("source_participant_id", index))
+            keys.add(sha256(_canonical([roots[name], source_id]).encode()).hexdigest())
+    return frozenset(keys)
+
+
+@dataclass(frozen=True, repr=False)
+class _FitProvenance:
+    """Private source records and the observed, immutable model membership."""
+
+    training: _Provenance | None
+    evaluation: _Provenance | None
+    roles: tuple
+
+    def __repr__(self):
+        return "<private fit provenance>"
+
+
+def capture_provenance(config, datasets, data, feature_names, *, manifest=None):
+    """Capture scientific definitions separately from local consistency state."""
+    _check_fields(
+        type(config).model_fields,
+        _SCIENTIFIC | _LOCAL_OUTPUT | _INSTALLATION | _RESOURCES,
+    )
+    local = config.model_dump(mode="json")
+    scientific = {key: local[key] for key in sorted(_SCIENTIFIC)}
+    if scientific["erp"] is not None:
+        erp = scientific["erp"]
+        _check_fields(erp, _ERP_OUTPUT | _ERP_SCIENTIFIC)
+        for component in erp["components"].values():
+            _check_fields(component, _COMPONENT_FIELDS)
+        scientific["erp"] = {key: erp[key] for key in sorted(_ERP_SCIENTIFIC)}
+    for ratio in scientific["power_band_ratios_list"]:
+        _check_fields(ratio, {"numerator", "denominator"})
+    profiles, seen, bindings, row_profiles = [], {}, [], []
+    for dataset in datasets:
+        records = (
+            manifest.loc[manifest.dataset == dataset.name].to_dict("records")
+            if manifest is not None
+            else [None]
+        )
+        for row in records:
+            profile = _profile(dataset)
+            if row is not None and config.which_sensor != "eeg":
+                profile["device"] = infer_device(
+                    str(row["selected_recording"]),
+                    dataset.device,
+                    config.which_sensor,
+                    logging.getLogger(__name__),
+                )
+            key = _canonical(profile)
+            if key not in seen:
+                seen[key] = f"input_{len(profiles) + 1:03d}"
+                profiles.append({"id": seen[key], **profile})
+            binding = (dataset.name, seen[key])
+            if binding not in bindings:
+                bindings.append(binding)
+            if row is not None:
+                row_profiles.append(
+                    (dataset.name, str(row["participant_id"]), seen[key])
+                )
+    resources = {}
+    for key in sorted(_RESOURCES):
+        active = config.apply_source_localization and (
+            key != "freesurfer_template_path" or config.apply_mri_template
+        )
+        if active and local[key] is not None:
+            resources[key] = _resource_identity(local[key])
+    document = dict(
+        recipe_version=1,
+        config=scientific,
+        input_profiles=profiles,
+        resources=resources,
+        feature_names=list(feature_names),
+        runtime=_runtime(),
+    )
+    columns = []
+    for name in data:
+        try:
+            digest = _column_digest(data[name])
+        except (TypeError, ValueError):
+            digest = None
+        columns.append((name, digest))
+    roots = tuple((dataset.name, str(dataset.root)) for dataset in datasets)
+    return _Provenance(
+        PipelineRecipe(_canonical(document)),
+        _canonical(local),
+        tuple(columns),
+        tuple(feature_names),
+        tuple(bindings),
+        roots,
+        _participant_keys(data, roots),
+        tuple(row_profiles),
+    )
+
+
+def finish_provenance(snapshot, data, feature_names):
+    """Bind completed features to settings captured before processing began."""
+    document = snapshot.recipe.to_dict()
+    document["feature_names"] = list(feature_names)
+    if "dataset" in data:
+        if snapshot._row_profiles:
+            present = {
+                (row.dataset, str(row.get("source_participant_id", index)))
+                for index, row in data.iterrows()
+            }
+            used = {
+                profile
+                for name, subject, profile in snapshot._row_profiles
+                if (name, subject) in present
+            }
+        else:
+            present = set(data.dataset)
+            used = {
+                profile
+                for name, profile in snapshot._dataset_profiles
+                if name in present
+            }
+        document["input_profiles"] = [
+            profile for profile in document["input_profiles"] if profile["id"] in used
+        ]
+    local = json.loads(snapshot._config_json)
+    for name, identity in document["resources"].items():
+        if _resource_identity(local[name]) != identity:
+            document["resources"][name] = dict(
+                kind="unresolved", sha256=None, status="changed_during_run"
+            )
+    columns = []
+    for name in data:
+        try:
+            digest = _column_digest(data[name])
+        except (TypeError, ValueError):
+            digest = None
+        columns.append((name, digest))
+    return _Provenance(
+        PipelineRecipe(_canonical(document)),
+        snapshot._config_json,
+        tuple(columns),
+        tuple(feature_names),
+        snapshot._dataset_profiles,
+        snapshot._dataset_roots,
+        _participant_keys(data, snapshot._dataset_roots),
+        snapshot._row_profiles,
+    )
+
+
+def compatible_recipes(left, right):
+    """Require the same method/runtime/schema and supported acquisition profiles."""
+    a, b = left.to_dict(), right.to_dict()
+    ap = {
+        _canonical({k: v for k, v in item.items() if k != "id"})
+        for item in a.pop("input_profiles")
+    }
+    bp = {
+        _canonical({k: v for k, v in item.items() if k != "id"})
+        for item in b.pop("input_profiles")
+    }
+    return a == b and bp <= ap

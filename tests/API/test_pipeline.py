@@ -61,7 +61,7 @@ def test_pipeline_collects_features_and_reports_without_changing_config(
 @pytest.mark.unit
 @pytest.mark.parametrize(
     "bad_mode",
-    ["exception", "after_csv", "wrong_id", "two_rows", "unreadable", "no_features"],
+    ["exception", "after_csv", "wrong_id", "two_rows", "unreadable"],
 )
 def test_pipeline_continue_never_collects_failed_files(
     tmp_path, cohort, monkeypatch, bad_mode
@@ -82,8 +82,6 @@ def test_pipeline_continue_never_collects_failed_files(
             pd.DataFrame({"f__x": [1, 2]}, index=["002", "002"]).to_csv(path)
         if bad_mode == "unreadable":
             path.write_text("garbage")
-        if bad_mode == "no_features":
-            pd.DataFrame({"scanner": ["MEGIN"]}, index=["002"]).to_csv(path)
 
     monkeypatch.setattr(pipeline, "process_participant", process)
     result = pipeline.Pipeline(
@@ -213,7 +211,7 @@ def test_multiple_datasets_keep_optional_line_frequencies(
     result = pipeline.Pipeline(config=Config(), output_dir=tmp_path / "out").run(
         [cohort, other]
     )
-    assert result.data.index.tolist() == ["001", "002", "003"]
+    assert result.data.index.tolist() == ["cohort::001", "cohort::002", "other::003"]
     assert result.summary["succeeded"] == 3
 
 
@@ -795,18 +793,82 @@ def test_erp_multiple_datasets_different_event_encodings(tmp_path, erp_cohort):
         ),
     )
     result = Pipeline(config=config, output_dir=tmp_path / "out").run([dataset, other])
-    assert result.data.index.tolist() == ["001", "002", "004"]
+    assert result.data.index.tolist() == ["erp::001", "erp::002", "other::004"]
     assert result.data.dataset.tolist() == ["erp", "erp", "other"]
     assert (
-        result.data.loc["001", list(result.feature_names)]
+        result.data.loc["erp::001", list(result.feature_names)]
         .astype(float)
-        .equals(result.data.loc["004", list(result.feature_names)].astype(float))
+        .equals(result.data.loc["other::004", list(result.feature_names)].astype(float))
     )
+    loaded = result.load_erp("erp::001")
+    assert loaded.features.index.tolist() == ["001"]
     manifest = pd.read_csv(result.paths["manifest"])
     assert json.loads(manifest.erp_events.iloc[-1])["annotation_map"] == {
         "a": "A",
         "b": "B",
     }
+    original_subject_file = (
+        Path(result.manifest.participant_output_dir.iloc[0]) / "features.csv"
+    )
+    repeated = Pipeline(config=config, output_dir=tmp_path / "out").run(
+        [dataset, other]
+    )
+    assert repeated.output_dir != result.output_dir
+    assert original_subject_file.is_file()
+    assert set(pd.read_csv(result.paths["qc"]).subject) == {
+        "erp::001",
+        "erp::002",
+        "other::004",
+    }
+    assert json.loads(result.paths["schema"].read_text()) == list(result.feature_names)
+    assert set(json.loads(result.paths["datasets"].read_text())) == {"erp", "other"}
+    if config.erp.save_report:
+        assert result.paths["report"].is_file()
+
+
+def test_erp_workers_use_frozen_config(tmp_path, erp_cohort, monkeypatch):
+    import shutil
+    from meganorm.API import pipeline
+
+    dataset, config = erp_cohort
+    shutil.rmtree(dataset.root / "003")
+    run = pipeline.Pipeline(
+        config=config, output_dir=tmp_path / "out", on_error="raise"
+    )
+    original = pipeline.process_erp_participant
+    frequencies = []
+
+    def mutate(info, **kwargs):
+        frequencies.append(kwargs["config"].cutoffFreqLow)
+        run.config.cutoffFreqLow = 5.0
+        return original(info, **kwargs)
+
+    monkeypatch.setattr(pipeline, "process_erp_participant", mutate)
+    result = run.run(dataset)
+    assert frequencies == [config.cutoffFreqLow, config.cutoffFreqLow]
+    assert result.recipe.to_dict()["config"]["cutoffFreqLow"] == config.cutoffFreqLow
+
+
+def test_erp_qc_schema_is_fatal_with_continue(tmp_path, erp_cohort, monkeypatch):
+    from meganorm.API import pipeline
+
+    dataset, config = erp_cohort
+    original = pipeline.process_erp_participant
+
+    def wrong_qc(info, **kwargs):
+        result = original(info, **kwargs)
+        if kwargs["participant_id"] == "001":
+            path = kwargs["output_root"] / "participants" / "001" / "qc.csv"
+            qc = pd.read_csv(path, dtype={"subject": str})
+            qc["idp"] = "wrong_feature"
+            qc.to_csv(path, index=False)
+        return result
+
+    monkeypatch.setattr(pipeline, "process_erp_participant", wrong_qc)
+    with pytest.raises(ValueError, match="QC identity/schema"):
+        pipeline.Pipeline(
+            config=config, output_dir=tmp_path / "out", on_error="continue"
+        ).run(dataset)
 
 
 def test_erp_rejects_unsupported_outputs_and_mutated_settings_before_writing(

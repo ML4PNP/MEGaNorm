@@ -1,5 +1,6 @@
 """Sequential orchestration over the existing feature extraction engine."""
 
+import copy
 import json
 import logging
 import shutil
@@ -15,8 +16,19 @@ from ._metadata import attach_metadata
 from ._processing import process_participant, process_erp_participant
 from .results import FeatureDataset
 from ._reporting import serialize_manifest, processing_row, build_run_report
+from ._provenance import capture_provenance, finish_provenance
 
 _LOG = logging.getLogger("meganorm.API.pipeline")
+
+
+class _NoUsableParticipants(RuntimeError):
+    """Recording failures left no usable rows in a cohort."""
+
+
+class _FeatureSchemaError(ValueError):
+    """A scientific feature contract changed; continue cannot make it valid."""
+
+
 _METADATA = {"subject", "scanner", "if_eroom", "number_of_epochs"}
 _AUXILIARY = {
     "empty-room": (
@@ -263,14 +275,35 @@ class Pipeline:
             )
         if len({d.name for d in datasets}) != len(datasets):
             raise ValueError("Dataset names must be unique.")
+        datasets = copy.deepcopy(datasets)
+        if len(datasets) > 1:
+            from ._cohorts import run_cohorts
+
+            return run_cohorts(self, datasets)
         manifest = pd.concat([d.discover() for d in datasets], ignore_index=True)
+        return self._run_single(datasets, manifest)
+
+    def _run_single(self, datasets, manifest):
+        """Execute a captured discovery manifest without re-discovering inputs."""
+        self._last_report = None
         if manifest.participant_id.duplicated().any():
             raise ValueError(
                 "Duplicate participant IDs across datasets; globally unique IDs are required."
             )
         if self.config.analysis_type == "erp":
-            return self._run_erp(datasets, manifest)
+            self._preflight_erp(datasets, manifest)
+            snapshot = capture_provenance(
+                self.config, datasets, pd.DataFrame(), (), manifest=manifest
+            )
+            result = self._run_erp(datasets, manifest)
+            result._provenance = finish_provenance(
+                snapshot, result.data, result.feature_names
+            )
+            return result
         counts = self._preflight(datasets, manifest)
+        snapshot = capture_provenance(
+            self.config, datasets, pd.DataFrame(), (), manifest=manifest
+        )
         self._reset_outputs(datasets, manifest)
         root = self.output_dir
         temp = root / "Features" / "temp"
@@ -312,6 +345,7 @@ class Pipeline:
             )
             table.to_csv(paths["processing"])
             paths["summary"].write_text(json.dumps(summary, indent=2), encoding="utf-8")
+            self._last_report = (table, summary, manifest, paths.copy(), root)
             return table, summary
 
         if self.progress:
@@ -360,9 +394,11 @@ class Pipeline:
                         )
                     names = tuple(c for c in frame if c not in _METADATA and "__" in c)
                     if not names:
-                        raise ValueError(f"No extracted features for {participant}.")
+                        raise _FeatureSchemaError(
+                            f"No extracted features for {participant}."
+                        )
                     if feature_names is not None and names != feature_names:
-                        raise ValueError(
+                        raise _FeatureSchemaError(
                             f"Inconsistent extracted feature columns for {participant}."
                         )
                     feature_names = names
@@ -374,12 +410,14 @@ class Pipeline:
                         error_type=type(error).__name__,
                         error_message=str(error),
                     )
-                    if self.on_error == "raise":
+                    if self.on_error == "raise" or isinstance(
+                        error, _FeatureSchemaError
+                    ):
                         raise
                 finally:
                     report()
             if not successful:
-                raise RuntimeError(
+                raise _NoUsableParticipants(
                     "All participants failed; inspect processing.csv and per-participant logs."
                 )
             collect_results(
@@ -414,22 +452,25 @@ class Pipeline:
                     summary["failed"],
                 )
             return FeatureDataset(
-                data, feature_names, manifest, processing, summary, root, paths
+                data,
+                feature_names,
+                manifest,
+                processing,
+                summary,
+                root,
+                paths,
+                finish_provenance(snapshot, data, feature_names),
             )
         finally:
             report()
 
-    def _run_erp(self, datasets, manifest):
-        """Run EEG ERP participants without resetting any prior run outputs."""
-        import uuid
-        import numpy as np
+    def _preflight_erp(self, datasets, manifest):
+        """Validate every ERP input before processing or replacing outputs."""
         from meganorm.src.erp import extract_erp_idps, _erp_components
         from meganorm.utils.erp import (
             ERPEventSpec,
             erp_metadata_paths,
             validate_erp_subject_id,
-            write_erp_json,
-            write_erp_table,
         )
 
         settings = self.config.erp
@@ -478,6 +519,21 @@ class Pipeline:
             datasets,
             manifest,
         )
+        return schema, counts
+
+    def _run_erp(self, datasets, manifest):
+        """Run EEG ERP participants without resetting any prior run outputs."""
+        import uuid
+        import numpy as np
+        from meganorm.utils.erp import (
+            write_erp_json,
+            write_erp_table,
+        )
+
+        config = self.config.model_copy(deep=True)
+        settings = config.erp
+        schema, counts = self._preflight_erp(datasets, manifest)
+        parent = (self.output_dir / "erp").resolve()
         root = parent / uuid.uuid4().hex
         root.mkdir(parents=True, exist_ok=False)
         paths = {
@@ -491,7 +547,7 @@ class Pipeline:
                 ("datasets", "datasets.json"),
             )
         }
-        write_erp_json(paths["config"], self.config.model_dump(mode="json"))
+        write_erp_json(paths["config"], config.model_dump(mode="json"))
         write_erp_json(paths["schema"], list(schema))
         write_erp_json(paths["datasets"], {d.name: d._settings() for d in datasets})
         serial = serialize_manifest(manifest, structured=True)
@@ -521,6 +577,7 @@ class Pipeline:
             )
             write_erp_table(paths["processing"], processing)
             write_erp_json(paths["summary"], summary)
+            self._last_report = (processing, summary, manifest, paths.copy(), root)
             if settings.save_report:
                 try:
                     from meganorm.plots.erp_report import write_erp_index
@@ -555,7 +612,7 @@ class Pipeline:
                     process_erp_participant(
                         info,
                         participant_id=participant,
-                        config=self.config,
+                        config=config.model_copy(deep=True),
                         output_root=root,
                     )
                     complete = json.loads((directory / "complete.json").read_text())
@@ -580,7 +637,7 @@ class Pipeline:
                         or complete.get("subject") != participant
                         or complete.get("feature_names") != list(schema)
                     ):
-                        raise ValueError(
+                        raise _FeatureSchemaError(
                             f"Invalid ERP feature identity/schema for {participant}."
                         )
                     frame = frame.apply(
@@ -610,7 +667,7 @@ class Pipeline:
                         or qc.idp.tolist() != list(schema)
                         or not qc.subject.eq(participant).all()
                     ):
-                        raise ValueError(
+                        raise _FeatureSchemaError(
                             "ERP QC identity/schema does not match features."
                         )
                     if status == "failed":
@@ -626,7 +683,9 @@ class Pipeline:
                         error_type=type(error).__name__,
                         error_message=str(error),
                     )
-                    if self.on_error == "raise":
+                    if self.on_error == "raise" or isinstance(
+                        error, _FeatureSchemaError
+                    ):
                         raise
                 except BaseException as error:
                     row.update(
@@ -636,7 +695,7 @@ class Pipeline:
                 finally:
                     report()
             if not frames:
-                raise RuntimeError(
+                raise _NoUsableParticipants(
                     "All participants failed; inspect processing.csv and participant logs."
                 )
             features = pd.concat(frames)

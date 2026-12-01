@@ -46,6 +46,10 @@ class Share:
             raise PrivacyError(
                 "Review the public definitions and metadata before export."
             )
+        if getattr(results, "recipe", None) is not None:
+            raise NotImplementedError(
+                "Stage 2 pipeline bundle export is not implemented yet; the old exporter cannot discard a captured pipeline recipe."
+            )
         if isinstance(results, SharedNormativeModel):
             if any(
                 v is not None

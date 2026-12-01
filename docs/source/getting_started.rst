@@ -119,14 +119,15 @@ only as an example.
        progressbar=True,
    )
 
-   results = NormativeModel(
+   model = NormativeModel(
        estimator=estimator,
        covariates=["age"],
        batch_effects=["sex", "site"],
        output_dir=output_dir / "normative_model",
        name="my_cohort_model",
        save_plots=False,
-   ).fit(features, responses=[response], train_fraction=0.8, random_state=42)
+   )
+   results = model.fit(features, responses=[response], train_fraction=0.8, random_state=42)
 
    print(results.predictions.head())
    print(results.z_scores.head())
@@ -172,14 +173,47 @@ Describe each cohort separately and pass their list to the pipeline:
 
    print(combined_features.data.groupby("dataset").size())
 
-Dataset names and participant identifiers must be unique across all input
-cohorts. For example, the second cohort could use ``sub-101`` through
-``sub-200``. Use compatible recordings and the same processing settings so
-that the extracted features match. Use ``combined_features`` in place of
-``features`` when fitting a model for the combined cohort.
+Dataset names must be unique. Local participant identifiers may overlap:
+combined tables use keys such as ``my_cohort::sub-001`` and
+``second_cohort::sub-001``, with the original identifier in
+``source_participant_id``. Reserved characters in the two key components are
+percent-encoded. Recording workers and subject-specific anatomy retain the
+original identifiers, with separate output directories for each dataset.
+Single-dataset runs retain their existing identifiers.
 
-If cohorts require different settings or have overlapping identifiers, process
-each separately with its own ``Config`` and output directory.
+Site and dataset are separate: an explicit ``site`` column is preserved; only
+a missing site column falls back to the dataset name. Resolve known duplicate
+people across cohorts before splitting for training and evaluation. Repeated
+recording paths are rejected; changed identifiers or copied recordings cannot
+establish that two rows describe different people.
+
+Use compatible recordings and the same processing settings so extracted
+features match. A feature-schema mismatch fails even with ``on_error="continue"``.
+Check both ``combined_features.data.groupby("dataset").size()`` and
+``combined_features.summary["datasets"]``: an entirely failed cohort is reported
+and contributes no training rows. Use ``combined_features`` in place of
+``features`` when fitting the combined model. If cohorts need different
+scientific settings, process them separately.
+
+Inspect the captured processing recipe
+--------------------------------------
+
+The pipeline records its scientific settings before processing. Fitting a
+FeatureDataset carries this immutable recipe into the fitted model and results:
+
+.. code-block:: python
+
+   features.recipe.to_dict()  # Portable settings; no local roots or participant rows.
+   model.recipe.sha256
+   config_for_another_run = model.config
+
+``model.config`` is an independent local Config; editing it does not change the
+fitted model's recipe. The original model retains local resource bindings for
+reuse on this machine. These paths are excluded from the portable recipe.
+Feature or selected-model-column edits invalidate captured provenance; rerun
+the pipeline, or use ``features.to_dataframe()`` for a local fit without a
+pipeline-sharing contract. Row reordering and the ordinary fit split/missing-row
+options remain supported. See :doc:`pipeline_provenance` for the Stage 1 scope.
 
 Further examples
 --------------------

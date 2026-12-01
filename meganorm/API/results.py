@@ -1,6 +1,6 @@
 """Small result containers; mutating a table does not update saved files."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 import pandas as pd
@@ -18,6 +18,12 @@ class FeatureDataset:
     summary: dict
     output_dir: Path
     paths: dict[str, Path]
+    _provenance: Any = field(default=None, repr=False)
+
+    @property
+    def recipe(self):
+        """Immutable portable processing recipe, or None for local-only tables."""
+        return self._provenance.recipe if self._provenance is not None else None
 
     def to_dataframe(self):
         """Return an independent copy for analysis or filtering."""
@@ -56,6 +62,11 @@ class FeatureDataset:
             raise ValueError("This result is not an ERP run.")
         if participant_id not in set(self.manifest.participant_id):
             raise KeyError(participant_id)
+        if "participant_output_dir" in self.manifest:
+            directory = self.manifest.loc[
+                self.manifest.participant_id == participant_id, "participant_output_dir"
+            ].iloc[0]
+            return load_erp_result(directory)
         return load_erp_result(self.output_dir / "participants" / participant_id)
 
     def plot_erp(self, participant_id, *, channels=None, show=False):
@@ -103,3 +114,9 @@ class NormativeResults:
     paths: dict[str, Path]
     summary: dict
     training_runtime: RuntimeVersions | None = None
+    _provenance: Any = field(default=None, repr=False)
+
+    @property
+    def recipe(self):
+        """Portable recipe retained from the fitted FeatureDataset, when present."""
+        return self._provenance.recipe if self._provenance is not None else None

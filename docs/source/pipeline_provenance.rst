@@ -1,0 +1,116 @@
+Pipeline provenance
+===================
+
+Stage 1 of the pipeline-sharing refactor captures scientific provenance and
+retains the fitted state on ``NormativeModel``. The existing ``fit`` method
+still returns ``NormativeResults``. Processing uses the ordinary ``Pipeline``
+for every dataset; there is no extraction API on ``Share``.
+
+Two cohorts through one fit
+---------------------------
+
+Define the datasets and Config as in :doc:`getting_started`, then use:
+
+.. code-block:: python
+
+   from meganorm.API import Pipeline, NormativeModel
+   from pcntoolkit import HBR
+
+   features = Pipeline(
+       config=config,
+       output_dir="reference_features",
+       on_error="continue",
+   ).run([dataset, second_dataset])
+
+   print(features.data.groupby("dataset").size())
+   print(features.summary["datasets"])
+   # Confirm usable rows from both intended reference cohorts before fitting.
+
+   model = NormativeModel(
+       estimator=HBR(cores=1, chains=2, draws=500, tune=500),
+       covariates=["age"],
+       batch_effects=["sex", "site"],
+       output_dir="reference_model",
+       save_plots=False,
+   )
+   results = model.fit(
+       features, responses=[features.feature_names[0]],
+       train_fraction=0.8, random_state=42,
+   )
+   model.recipe.to_dict()
+   config_for_another_run = model.config
+
+The sampling settings illustrate the API. Evaluate convergence and scientific
+validity separately. Feature selection should follow the intended analysis.
+
+What is captured
+----------------
+
+``features.recipe``, ``model.recipe`` and ``results.recipe`` expose the portable
+snapshot. ``to_dict()`` returns a copy. The recipe contains scientific Config
+settings, typed ERP definitions, acquisition/input profiles, feature names,
+declared resource fingerprints and processing dependency versions. Profile IDs
+are anonymous; internal dataset names, participant rows, local paths and private
+consistency fingerprints are excluded. Scientific labels are not automatically
+certified for publication: public metadata review remains necessary.
+
+Only profiles contributing usable feature rows remain in a completed recipe.
+MEG device inference uses the processing engine's rules on the selected
+recordings. Dataset settings, discovery manifests and worker configurations
+are captured before processing, so editing the original objects cannot change
+later participants or cohorts in that run.
+Local output flags and installation paths are excluded; shared atlases and
+templates are represented by content digests rather than filesystem paths.
+Missing, changing or symlinked resources are marked unverified, without blocking
+an otherwise supported local processing operation. They cannot establish a
+portable sharing contract. Subject anatomy and recording-specific resources
+remain local inputs.
+
+Private consistency checks detect changed selected model columns and known
+participant overlap between training and explicit test runs, including a
+single-dataset run compared with a combined run. The actual participant-ID
+column is also checked when a custom identifier is used. Disjoint, verified
+explicit training and test cohorts that reuse local IDs receive ``train::``
+and ``test::`` prefixes before model preparation. The fitted wrapper retains
+private source records and the observed train/test/excluded roles independently
+of the editable results table. These checks do not identify
+the same person under different source roots or identifiers. A plain DataFrame
+can still be fitted locally; its model has no captured recipe and ``model.config``
+raises an explanatory error.
+
+Multi-dataset outputs
+---------------------
+
+Combined tables use dataset-qualified keys; ``source_participant_id`` retains
+each recording's identifier. Cohort workers use separate directories, preserving
+local anatomy and demographic lookups. A completely failed cohort is visible in
+the combined processing report and per-dataset summary. If every cohort fails,
+the pipeline raises. Incompatible feature schemas always raise.
+
+REST reruns retain the existing warning/replacement behavior. ERP runs use unique
+run directories so prior outputs remain available. ``features.load_erp`` accepts
+the qualified combined-table key and resolves the original participant output.
+The returned single-participant ERP result retains its recording-level ID.
+Combined ERP runs also retain QC, schema, dataset settings and optional report
+paths. Child runs live inside the managed ``Features/cohorts`` directory; an
+unrelated ``datasets`` directory is never a cleanup target.
+
+Implemented and planned
+-----------------------
+
+Stage 1 implements provenance capture, multi-dataset identity/reporting and the
+fitted model lifecycle. It does not implement the replacement bundle, fetched
+``NormativeModel`` reconstruction, or public ``NormativeModel.calibrate/extend``
+methods. Those follow in the approved later stages.
+
+The previous experimental exporter explicitly refuses newly provenance-bearing
+fits, including their native backend, rather than silently dropping the recipe.
+The older model-only machinery is retained temporarily until its replacement
+stage; it is not the full pipeline-sharing workflow.
+
+Native feasibility checks with PCNToolkit 1.4.0 verified ordinary HBR with age,
+sex and site on two synthetic cohorts. Parent, transferred and extended states
+reloaded with matching predictions and z-scores. Calibration retained input
+scalers; extension refitted them and retained old/new site support. This is a
+small backend experiment, not validation of a production exporter, a real MEG
+dataset or scientific model quality.
