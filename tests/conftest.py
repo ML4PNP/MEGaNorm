@@ -46,3 +46,43 @@ def freq_bands():
 @pytest.fixture
 def individualized_band_ranges():
     return {"Alpha": (-2.0, 2.0)}
+
+
+@pytest.fixture(scope="session", params=["hbr", "blr", "hbr-multi"])
+def shared_fit(request, tmp_path_factory):
+    from pcntoolkit import BLR, HBR
+    from meganorm.API import NormativeModel, Share
+    from sharing.test_share import features, PUBLIC
+
+    root = tmp_path_factory.mktemp("pipeline-model")
+    multi = request.param == "hbr-multi"
+    responses = ("roi", "other") if multi else ("roi",)
+    f = features(root, responses=responses, multi=multi)
+    estimator = (
+        BLR()
+        if request.param == "blr"
+        else HBR(cores=1, chains=2, draws=20, tune=20, progressbar=False)
+    )
+    model = NormativeModel(
+        estimator=estimator,
+        covariates=["age", "weight"] if multi else ["age"],
+        batch_effects=["sex", "site"],
+        output_dir=root / "fit",
+        save_models=False,
+        save_plots=False,
+        evaluate=False,
+    )
+    model.fit(f, responses=responses, train_fraction=None)
+    bundle = Share.export(
+        model,
+        output_dir=root / "bundle",
+        model_id="test/pipeline",
+        version="0.1.0",
+        metadata=PUBLIC,
+        metadata_reviewed=True,
+    )
+    return (
+        model,
+        bundle,
+        features(root / "evaluation", seed=43, responses=responses, multi=multi),
+    )

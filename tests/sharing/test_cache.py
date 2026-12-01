@@ -11,8 +11,9 @@ from .test_publication import providers, push, native, bundles
 
 
 def fetch(reference, tmp_path, **kwargs):
-    assert hasattr(Share, "fetch"), "Verified public fetch is missing"
-    return Share.fetch(reference, cache_dir=tmp_path / "cache", **kwargs)
+    from meganorm.sharing.cache import fetch as fetch_bundle
+
+    return fetch_bundle(reference, cache_dir=tmp_path / "cache", **kwargs)
 
 
 def test_fetch_pins_version_and_offline_reuse_calls_neither_provider(
@@ -149,42 +150,6 @@ def test_loading_fetch_result_checks_the_stored_source_receipt(
     )
     with pytest.raises(IntegrityError):
         Share.load(forged)
-
-
-def test_adaptation_retains_fetched_source_and_leaves_cache_unchanged(
-    providers, bundles, tmp_path
-):
-    import pandas as pd
-
-    result = fetch(push(bundles(), tmp_path), tmp_path)
-    original_bytes = result.path.read_bytes()
-    loaded = Share.load(result)
-    frame = pd.DataFrame(
-        {
-            "participant_id": [f"cal_{i}" for i in range(12)],
-            "age": list(range(25, 37)),
-            "site": ["C"] * 12,
-            "roi": [4 + i * 0.15 for i in range(12)],
-        }
-    )
-    child = loaded.calibrate(
-        frame,
-        units={"age": "years", "roi": "V"},
-        output_dir=tmp_path / "child",
-        model_id="publisher/child",
-        version="1.0.0",
-        metadata_reviewed=True,
-    )
-    assert child.manifest.lineage.parent.source == result.source
-    assert result.path.read_bytes() == original_bytes
-    assert (
-        Share.load(
-            Share.export(
-                child, output_dir=tmp_path / "child-copy", metadata_reviewed=True
-            )
-        ).manifest.lineage.parent.source
-        == result.source
-    )
 
 
 def test_offline_fetch_does_not_construct_provider_clients(

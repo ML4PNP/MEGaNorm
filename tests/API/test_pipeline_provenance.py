@@ -223,26 +223,6 @@ def test_incompatible_test_recipe_is_rejected_before_fitting(tmp_path, cohorts):
     assert not (tmp_path / "model").exists()
 
 
-def test_old_export_cannot_silently_discard_pipeline_recipe(tmp_path, cohorts):
-    features = Pipeline(
-        config=Config(), output_dir=tmp_path / "features", progress=False
-    ).run(cohorts[0])
-    model, results = fit_model(tmp_path, features)
-    for value in (model, results):
-        with pytest.raises(NotImplementedError, match="pipeline bundle|Stage 2"):
-            Share.export(value, output_dir=tmp_path / "export", metadata_reviewed=True)
-    assert not (tmp_path / "export").exists()
-    from meganorm.sharing import export_model
-
-    with pytest.raises(NotImplementedError, match="pipeline bundle|Stage 2"):
-        export_model(
-            results.model,
-            metadata={},
-            output_dir=tmp_path / "export",
-            metadata_reviewed=True,
-        )
-
-
 def test_pipeline_snapshot_precedes_worker_mutation(tmp_path, cohorts, monkeypatch):
     from meganorm.API import pipeline
 
@@ -534,3 +514,37 @@ def test_fitted_model_preserves_private_observed_roles(tmp_path, cohorts):
     roles = tuple((str(i), row.split) for i, row in results.participants.iterrows())
     results.participants["split"] = "changed"
     assert model._fit_provenance.roles == roles
+
+
+def test_two_dataset_pipeline_model_export_load_and_predict(tmp_path, cohorts):
+    import numpy as np
+
+    for cohort in cohorts:
+        cohort.units = {"age": "years"}
+    features = Pipeline(
+        config=Config(), output_dir=tmp_path / "features", progress=False
+    ).run(cohorts)
+    model, _ = fit_model(tmp_path, features)
+    assert features.units["age"] == model.units["age"] == "years"
+    bundle = Share.export(
+        model,
+        output_dir=tmp_path / "bundle",
+        model_id="test/pipeline",
+        version="0.1.0",
+        metadata=dict(
+            title="Synthetic reference",
+            description="Test",
+            authors=["Test group"],
+            license="CC-BY-4.0",
+        ),
+        metadata_reviewed=True,
+    )
+    loaded = Share.load(bundle)
+    np.testing.assert_allclose(
+        loaded.predict(features).z_scores,
+        model.predict(features).z_scores,
+        rtol=1e-6,
+        atol=1e-8,
+    )
+    assert loaded.recipe == model.recipe
+    assert loaded.manifest.responses[0].unit == "1"

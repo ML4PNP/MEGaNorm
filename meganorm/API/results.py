@@ -8,6 +8,15 @@ from meganorm.sharing.versions import RuntimeVersions
 
 
 @dataclass
+class PredictionResults:
+    """Aligned local predictions and z-scores, excluded from sharing bundles."""
+
+    predictions: pd.DataFrame
+    z_scores: pd.DataFrame
+    participant_index: tuple[object, ...]
+
+
+@dataclass
 class FeatureDataset:
     """Extracted features, participant metadata, processing outcomes and paths."""
 
@@ -24,6 +33,11 @@ class FeatureDataset:
     def recipe(self):
         """Immutable portable processing recipe, or None for local-only tables."""
         return self._provenance.recipe if self._provenance is not None else None
+
+    @property
+    def units(self):
+        """Captured measurement units; generated IDPs are defined by the recipe."""
+        return self._provenance.units_for(self.data.columns) if self._provenance else {}
 
     def to_dataframe(self):
         """Return an independent copy for analysis or filtering."""

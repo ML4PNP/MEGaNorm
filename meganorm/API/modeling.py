@@ -5,6 +5,7 @@ import shutil
 import json
 import logging
 import warnings
+from tempfile import TemporaryDirectory
 from pathlib import Path, PureWindowsPath
 from collections.abc import Sequence
 from typing import Literal
@@ -16,7 +17,7 @@ from meganorm.src.normative_modeling import nm_model_train
 from .datasets import _path
 from ._metadata import normalize_ids
 from ._pcntoolkit import extract_test_outputs, prepare_data
-from .results import FeatureDataset, NormativeResults
+from .results import FeatureDataset, NormativeResults, PredictionResults
 from ._provenance import compatible_recipes, _FitProvenance
 from meganorm.sharing.versions import capture_runtime_versions
 
@@ -71,7 +72,7 @@ def _validate_responses(responses):
 
 
 class NormativeModel:
-    """Fit an explicitly configured PCNtoolkit regression template locally.
+    """Fit and reuse an explicitly configured PCNtoolkit regression model.
 
     Responses and covariates must be numeric. missing='drop' performs complete
     case filtering only over selected model columns. No imputation is applied.
@@ -128,6 +129,9 @@ class NormativeModel:
         self._training_runtime = None
         self._fit_contract = None
         self._fit_provenance = None
+        self._units = {}
+        self._manifest = None
+        self._bundle_sha256 = None
 
     @property
     def is_fitted(self):
@@ -145,7 +149,7 @@ class NormativeModel:
 
         The original model keeps local resource bindings for local reuse. These
         bindings are excluded from its portable recipe and must be rebound when
-        loading a future pipeline bundle on another machine.
+        processing raw recordings with a loaded bundle on another machine.
         """
         if self._provenance is None:
             raise RuntimeError(
@@ -218,6 +222,12 @@ class NormativeModel:
             test_data._provenance if isinstance(test_data, FeatureDataset) else None
         )
         columns = [*self.covariates, *self.batch_effects, *responses]
+        units = provenance.units_for(self.covariates) if provenance else {}
+        if (
+            test_provenance is not None
+            and test_provenance.units_for(self.covariates) != units
+        ):
+            raise ValueError("Training and held-out Dataset units must match.")
         for source, record in ((data, provenance), (test_data, test_provenance)):
             if record is not None:
                 identity = (
@@ -402,6 +412,7 @@ class NormativeModel:
             covariates=list(self.covariates),
             batch_effects=list(self.batch_effects),
             responses=list(responses),
+            participant_id=self.participant_id,
             train_fraction=train_fraction,
             random_state=random_state,
             missing=self.missing,
@@ -433,6 +444,7 @@ class NormativeModel:
         self._provenance = provenance
         self._training_runtime = training_runtime
         self._fit_contract = json.dumps(summary, sort_keys=True, allow_nan=False)
+        self._units = units
         self._fit_provenance = _FitProvenance(
             provenance,
             test_provenance,
@@ -453,3 +465,145 @@ class NormativeModel:
             training_runtime,
             provenance,
         )
+
+    def _validate_fitted_contract(self):
+        contract = json.loads(self._fit_contract)
+        backend = self._backend
+        if (
+            self.participant_id != contract["participant_id"]
+            or list(self.covariates) != contract["covariates"]
+            or list(self.batch_effects) != contract["batch_effects"]
+            or list(backend.covariates) != contract["covariates"]
+            or list(backend.response_vars) != contract["responses"]
+            or list(backend.unique_batch_effects) != contract["batch_effects"]
+            or backend.inscaler != contract["input_scaler"]
+            or backend.outscaler != contract["output_scaler"]
+        ):
+            raise ValueError("Fitted model definitions changed after fitting.")
+
+    @property
+    def units(self):
+        """Independent copy of captured input measurement units; None means unspecified."""
+        return dict(self._units)
+
+    @property
+    def manifest(self):
+        """Validated bundle metadata for a loaded model, otherwise None."""
+        return self._manifest.model_copy(deep=True) if self._manifest else None
+
+    @property
+    def bundle_sha256(self):
+        """Digest retained when loading a portable model."""
+        return self._bundle_sha256
+
+    @property
+    def capabilities(self):
+        """Operations implemented for the current fitted model."""
+        return ("predict",) if self.is_fitted else ()
+
+    def predict(self, data, *, output_dir=None):
+        """Predict and calculate z-scores without refitting or changing model state.
+
+        Pipeline-fitted models require a compatible, unmodified FeatureDataset.
+        Measurement units come from Dataset metadata. All modeled responses are
+        required for z-scores; missing/nonfinite values and unknown batch labels
+        are rejected. Returns PredictionResults in input participant order and
+        fitted response order. An optional new local directory receives CSVs.
+        """
+        if not self.is_fitted:
+            raise RuntimeError("Fit or load a model before prediction.")
+        self._validate_fitted_contract()
+        responses = tuple(self._backend.response_vars)
+        required = [*self.covariates, *self.batch_effects, *responses]
+        if self.recipe is not None:
+            if not isinstance(data, FeatureDataset) or data._provenance is None:
+                raise ValueError(
+                    "Prediction requires a FeatureDataset with pipeline provenance."
+                )
+            if not compatible_recipes(self.recipe, data.recipe):
+                raise ValueError(
+                    "Prediction requires a compatible pipeline recipe and input profiles."
+                )
+            identity = (
+                [self.participant_id]
+                if self.participant_id in data.data.columns
+                else []
+            )
+            data._provenance.validate(
+                data.data, data.feature_names, [*required, *identity]
+            )
+            if data._provenance.units_for(self.covariates) != self._units:
+                raise ValueError(
+                    "Prediction Dataset units must match the fitted measurement units."
+                )
+        if not isinstance(data, (FeatureDataset, pd.DataFrame)):
+            raise TypeError("data must be a FeatureDataset or DataFrame.")
+        frame = normalize_ids(
+            data.data if isinstance(data, FeatureDataset) else data, self.participant_id
+        )
+        if (
+            frame.empty
+            or not frame.columns.is_unique
+            or not set(required) <= set(frame)
+        ):
+            raise ValueError(
+                "Supply unique columns and all covariates, batch labels and measured responses."
+            )
+        frame = frame[required].copy()
+        for column in (*self.covariates, *responses):
+            series = frame[column]
+            if (
+                not pd.api.types.is_numeric_dtype(series)
+                or pd.api.types.is_bool_dtype(series)
+                or pd.api.types.is_complex_dtype(series)
+                or not np.isfinite(series.to_numpy(dtype=float, na_value=np.nan)).all()
+            ):
+                raise ValueError(
+                    "Covariates and responses must contain finite real numbers."
+                )
+        for name, labels in self._backend.unique_batch_effects.items():
+            if (
+                frame[name].isna().any()
+                or not frame[name].astype(str).isin(labels).all()
+            ):
+                raise ValueError(
+                    "Unknown batch categories require calibration before prediction."
+                )
+        output = Path(output_dir).expanduser() if output_dir is not None else None
+        if output is not None and (output.exists() or output.is_symlink()):
+            raise FileExistsError("Prediction output directory already exists.")
+        # Native predict lazily builds graphs and changes cached state. Work on an
+        # independent copy to preserve both original and loaded fitted objects.
+        backend = copy.deepcopy(self._backend)
+        backend.savemodel = backend.saveresults = backend.saveplots = (
+            backend.evaluate_model
+        ) = False
+        with TemporaryDirectory(prefix="meganorm-predict-") as work:
+            backend.save_dir = work
+            prepared = prepare_data(
+                frame.reset_index(),
+                responses=responses,
+                covariates=self.covariates,
+                batch_effects=self.batch_effects,
+                participant_id=self.participant_id,
+                train_fraction=None,
+                random_state=0,
+            )
+            backend.predict(prepared)
+            predictions, z_scores, _ = extract_test_outputs(
+                backend, prepared, responses, evaluate=False
+            )
+        for table in (predictions, z_scores):
+            if (
+                tuple(table.index) != tuple(frame.index)
+                or list(table.columns) != list(responses)
+                or not np.isfinite(table.to_numpy()).all()
+            ):
+                raise RuntimeError(
+                    "PCNToolkit returned nonfinite or misaligned predictions."
+                )
+        if output is not None:
+            output.mkdir(parents=True, mode=0o700)
+            predictions.to_csv(output / "predictions.csv")
+            z_scores.to_csv(output / "z_scores.csv")
+        return PredictionResults(predictions, z_scores, tuple(frame.index))

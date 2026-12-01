@@ -71,16 +71,3 @@ def test_invalid_cohorts_rejected(config, change):
         config["responses"]["site"] = config["responses"].pop("feature")
     with pytest.raises(ValueError):
         make("train", sites, rows, 42, config=config)
-
-
-def test_sharing_hbr_template_uses_the_supported_likelihood():
-    from meganorm import sharing
-
-    assert hasattr(sharing, "hbr_template"), "Public HBR template is missing"
-    model = sharing.hbr_template(draws=30, tune=40, chains=2, cores=1)
-    document = model.to_dict()
-    assert document["likelihood"]["name"] == "SHASHb"
-    assert document["draws"] == 30 and document["tune"] == 40
-    assert document["nuts_sampler"] == "pymc"
-    with pytest.raises(ValueError):
-        sharing.hbr_template(draws=True)

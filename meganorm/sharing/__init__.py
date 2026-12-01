@@ -5,7 +5,6 @@ from .schema import (
     BundleManifest,
     FetchedModel,
     ModelBundle,
-    PredictionResults,
     PublicationPreview,
     PublishedRelease,
     canonical_manifest,
@@ -20,7 +19,6 @@ __all__ = [
     "BundleManifest",
     "FetchedModel",
     "ModelBundle",
-    "PredictionResults",
     "PublicationPreview",
     "PublishedRelease",
     "ManifestValidationError",
@@ -33,10 +31,6 @@ __all__ = [
 from .compatibility import validate_compatibility
 from .versions import RuntimeVersions, capture_runtime_versions
 
-from .bundle import BundleLimits, export_model, validate_bundle, load_backend
+from .bundle import BundleLimits, validate_bundle
 
-__all__ += ["BundleLimits", "export_model", "validate_bundle", "load_backend"]
-
-from .templates import hbr_template
-
-__all__ += ["hbr_template"]
+__all__ += ["BundleLimits", "validate_bundle"]

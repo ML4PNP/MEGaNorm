@@ -16,7 +16,7 @@ import pytest
 def test_live_synthetic_versions_and_read_only_denial(manifest, tmp_path):
     pytest.importorskip("huggingface_hub")
     from pcntoolkit import NormativeModel
-    from meganorm.sharing import export_model
+    from tests.sharing.test_bundle import export_model
     from meganorm.sharing.errors import AuthorizationError, VersionConflictError
     from meganorm.sharing.huggingface import HuggingFaceTransport
     from .conftest import data, hbr
@@ -45,7 +45,7 @@ def test_live_synthetic_versions_and_read_only_denial(manifest, tmp_path):
     model.fit(data())
     metadata = copy.deepcopy(manifest)
     metadata.pop("files")
-    metadata["adapter"]["profile"] = "hbr-shashb-linear-site"
+    metadata["adapter"]["profile"] = "hbr-native"
     metadata["model_id"] = repo_id
     metadata["metadata"]["title"] = "MEGaNorm synthetic transport test"
     base = time.time_ns()

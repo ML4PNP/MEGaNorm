@@ -46,6 +46,8 @@ class Dataset:
     Relative demographic and auxiliary paths are resolved against root. Device
     and line frequency follow the existing processing engine's inference rules.
     Participant-specific auxiliary directories use the exact recording folder IDs.
+    Optional units maps demographic measurement columns to unit labels (for
+    example {"age": "years"}); generated IDPs require no manual declaration.
     """
 
     def __init__(
@@ -62,6 +64,7 @@ class Dataset:
         options: Mapping[str, object] | None = None,
         erp_events: ERPEventSpec | Mapping | None = None,
         erp_montage: ERPMontageSettings | Mapping | None = None,
+        units: Mapping[str, str] | None = None,
     ):
         for label, value in [
             ("name", name),
@@ -95,6 +98,23 @@ class Dataset:
         options = dict(options or {})
         if unknown := set(options) - _OPTIONS:
             raise ValueError(f"Unknown dataset options: {sorted(unknown)}")
+        if units is not None and (
+            not isinstance(units, Mapping)
+            or any(
+                not isinstance(key, str)
+                or not key.strip()
+                or key != key.strip()
+                or not isinstance(value, str)
+                or not value.strip()
+                or value != value.strip()
+                or any(ord(c) < 32 for c in key + value)
+                for key, value in units.items()
+            )
+        ):
+            raise ValueError(
+                "units must map measurement column names to nonempty unit labels."
+            )
+        self.units = dict(units or {})
         self.name, self.task, self.extension = name, task, extension
         self.root = _path(root)
         self.demographics = (
@@ -156,6 +176,7 @@ class Dataset:
             line_freq=settings.pop("line_freq", 50),
             erp_events=settings.pop("erp_events", None),
             erp_montage=settings.pop("erp_montage", None),
+            units=settings.pop("units", None),
             options=settings,
         )
 

@@ -155,10 +155,10 @@ def native_model(tmp_path_factory):
 
 @pytest.fixture
 def bundle(native_model, manifest, tmp_path):
-    from meganorm.sharing import export_model
+    from tests.sharing.test_bundle import export_model
 
     manifest.pop("files")
-    manifest["adapter"]["profile"] = "hbr-shashb-linear-site"
+    manifest["adapter"]["profile"] = "hbr-native"
     return export_model(
         native_model,
         metadata=manifest,
@@ -457,7 +457,7 @@ def test_missing_sdk_does_not_break_local_imports():
 import sys
 sys.modules['huggingface_hub'] = None
 from meganorm.sharing import validate_bundle
-from meganorm.API import SharedNormativeModel
+from meganorm.API import NormativeModel, Share
 from meganorm.sharing.huggingface import HuggingFaceTransport
 try:
     HuggingFaceTransport()
@@ -559,10 +559,10 @@ def test_descriptor_concurrent_conflict_is_not_overwritten(bundle, service):
 def test_namespace_access_is_decided_by_the_provider(
     native_model, manifest, service, tmp_path, namespace, allowed
 ):
-    from meganorm.sharing import export_model
+    from tests.sharing.test_bundle import export_model
 
     manifest.pop("files")
-    manifest["adapter"]["profile"] = "hbr-shashb-linear-site"
+    manifest["adapter"]["profile"] = "hbr-native"
     manifest["model_id"] = service.repo_id = f"{namespace}/example"
     service.allow_write = allowed
     bundle = export_model(

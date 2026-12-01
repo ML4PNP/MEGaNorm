@@ -7,9 +7,53 @@ import zipfile
 import pytest
 
 
-def export(model, metadata, path):
-    from meganorm.sharing import export_model
+def recipe_for(metadata):
+    from meganorm.API import Config, Dataset
+    from meganorm.API._provenance import capture_provenance
+    import pandas as pd
 
+    return capture_provenance(
+        Config(),
+        [
+            Dataset(
+                name="fixture",
+                root="/synthetic",
+                task="rest",
+                extension=".fif",
+                device="MEGIN",
+            )
+        ],
+        pd.DataFrame(),
+        tuple(r["name"] for r in metadata["responses"]),
+    ).recipe
+
+
+def export_model(model, *, metadata, output_dir, metadata_reviewed=False, **kwargs):
+    # Adapter/transport tests use native fixtures. The public API is tested through
+    # actual MEGaNorm fits in test_share; this private helper is not shipped.
+    from meganorm.sharing.bundle import _export_model
+    import copy
+
+    metadata = copy.deepcopy(metadata)
+    recipe = recipe_for(metadata)
+    metadata["recipe_sha256"] = recipe.sha256
+    return _export_model(
+        model,
+        metadata=metadata,
+        recipe=recipe.to_dict(),
+        output_dir=output_dir,
+        metadata_reviewed=metadata_reviewed,
+        **kwargs,
+    )
+
+
+def load_backend(path, **kwargs):
+    from meganorm.sharing.bundle import _load_bundle
+
+    return _load_bundle(path, **kwargs)[0]
+
+
+def export(model, metadata, path):
     return export_model(
         model, metadata=metadata, output_dir=path, metadata_reviewed=True
     )
@@ -32,7 +76,7 @@ def test_export_is_deterministic(fitted, metadata, tmp_path):
 
 
 def test_review_and_overwrite(fitted, metadata, tmp_path):
-    from meganorm.sharing import export_model
+    from tests.sharing.test_bundle import export_model
     from meganorm.sharing.errors import PrivacyError, VersionConflictError
 
     with pytest.raises(PrivacyError):
@@ -43,31 +87,6 @@ def test_review_and_overwrite(fitted, metadata, tmp_path):
     with pytest.raises(VersionConflictError):
         export(fitted[0], metadata, tmp_path / "out")
     assert out.path.read_bytes() == before
-
-
-def test_stage3_bundle_remains_loadable(fitted, metadata, tmp_path):
-    """Adding adaptation metadata must not invalidate existing canonical archives."""
-    from meganorm.sharing import load_backend, validate_bundle
-
-    original = export(fitted[0], metadata, tmp_path / "original")
-    legacy = tmp_path / "stage3.zip"
-    with zipfile.ZipFile(original.path) as source, zipfile.ZipFile(legacy, "w") as dest:
-        for member in source.infolist():
-            content = source.read(member)
-            if member.filename == "manifest.json":
-                document = json.loads(content)
-                document["lineage"].pop("settings", None)
-                content = json.dumps(
-                    document,
-                    sort_keys=True,
-                    ensure_ascii=False,
-                    allow_nan=False,
-                    separators=(",", ":"),
-                ).encode()
-            dest.writestr(member, content)
-    assert validate_bundle(legacy).valid
-    restored = load_backend(legacy)
-    assert restored.response_vars == fitted[0].response_vars
 
 
 @pytest.mark.parametrize(
@@ -96,7 +115,8 @@ def test_link_rejected(tmp_path):
 
 
 def test_limits_and_tampering(fitted, metadata, tmp_path):
-    from meganorm.sharing import validate_bundle, BundleLimits, load_backend
+    from meganorm.sharing import validate_bundle, BundleLimits
+    from tests.sharing.test_bundle import load_backend
     from meganorm.sharing.errors import IntegrityError
 
     result = export(fitted[0], metadata, tmp_path / "out")

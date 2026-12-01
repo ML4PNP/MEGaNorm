@@ -13,7 +13,7 @@ from .API import (
     NormativeModel,
     FeatureDataset,
     NormativeResults,
-    SharedNormativeModel,
+    Share,
     PredictionResults,
 )
 
@@ -24,6 +24,6 @@ __all__ += [
     "NormativeModel",
     "FeatureDataset",
     "NormativeResults",
-    "SharedNormativeModel",
+    "Share",
     "PredictionResults",
 ]

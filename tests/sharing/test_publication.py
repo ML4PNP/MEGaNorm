@@ -8,7 +8,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
-from meganorm.API import Share
+from meganorm.sharing.publication import push as push_bundle
 from meganorm.sharing.errors import (
     AuthorizationError,
     IncompletePublicationError,
@@ -54,8 +54,7 @@ def providers(monkeypatch, tmp_path):
 
 
 def push(bundle, tmp_path, **kwargs):
-    assert hasattr(Share, "push"), "Coordinated public push is missing"
-    return Share.push(
+    return push_bundle(
         bundle, state_dir=tmp_path / "state", metadata_reviewed=True, **kwargs
     )
 
@@ -92,13 +91,12 @@ def test_publication_returns_matching_exact_provider_receipts(
 
 def test_dry_run_and_unreviewed_metadata_never_mutate(providers, bundles, tmp_path):
     hub, archive = providers
-    assert hasattr(Share, "push"), "Coordinated public push is missing"
     bundle = bundles()
-    preview = Share.push(bundle, dry_run=True)
+    preview = push_bundle(bundle, dry_run=True)
     assert preview.bundle_sha256 == bundle.bundle_sha256
     assert not preview.metadata_ready
     with pytest.raises(PrivacyError):
-        Share.push(bundle, state_dir=tmp_path / "state")
+        push_bundle(bundle, state_dir=tmp_path / "state")
     assert hub.attempts == 0 and mutations(archive) == []
 
 

@@ -216,7 +216,7 @@ def native(tmp_path_factory):
 
 @pytest.fixture
 def bundles(native, manifest, tmp_path):
-    from meganorm.sharing import export_model
+    from tests.sharing.test_bundle import export_model
 
     manifest.pop("files")
 

@@ -16,11 +16,11 @@ from .errors import (
 from .schema import parse_manifest
 
 # Key: (adapter, format, profile). Value: exact (producer, consumer) versions.
-# Stage 0 evidence: docs/development/sharing/stage0-audit.md.
+# Pipeline-format support is verified by native and public-API round-trip tests.
 ADAPTER_COMPATIBILITY = MappingProxyType(
     {
-        ("pcntoolkit", 1, "blr-default-site"): frozenset({("1.4.0", "1.4.0")}),
-        ("pcntoolkit", 1, "hbr-shashb-linear-site"): frozenset({("1.4.0", "1.4.0")}),
+        ("pcntoolkit", 1, "blr-native"): frozenset({("1.4.0", "1.4.0")}),
+        ("pcntoolkit", 1, "hbr-native"): frozenset({("1.4.0", "1.4.0")}),
     }
 )
 

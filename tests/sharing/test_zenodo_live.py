@@ -16,7 +16,7 @@ import pytest
 )
 def test_live_sandbox_two_versions_with_lost_publish_response(manifest, tmp_path):
     from pcntoolkit import BLR, NormativeModel
-    from meganorm.sharing import export_model
+    from tests.sharing.test_bundle import export_model
     from meganorm.sharing.errors import IncompletePublicationError
     from meganorm.sharing.zenodo import ZenodoTransport
     from .conftest import data

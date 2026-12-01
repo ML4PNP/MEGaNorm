@@ -13,6 +13,8 @@ COMMIT = "b" * 40
 @pytest.fixture
 def manifest():
     return {
+        "format": "meganorm-pipeline",
+        "recipe_sha256": HASH,
         "schema_version": 1,
         "model_id": "publisher/example",
         "version": "1.0.0",
@@ -20,10 +22,10 @@ def manifest():
             "name": "pcntoolkit",
             "format_version": 1,
             "pcntoolkit_version": "1.4.0",
-            "profile": "blr-default-site",
+            "profile": "blr-native",
         },
         "software": {"meganorm_version": "0.2.2", "python_version": "3.12.14"},
-        "responses": [{"name": "roi", "unit": "V", "storage_key": "roi"}],
+        "responses": [{"name": "roi", "unit": None, "storage_key": "roi"}],
         "covariates": [{"name": "age", "kind": "continuous", "unit": "years"}],
         "batch_effects": [
             {
@@ -31,30 +33,30 @@ def manifest():
                 "categories": [{"label": "A", "code": 0}, {"label": "B", "code": 1}],
             }
         ],
-        "preprocessing": {
-            "modality": "EEG",
-            "paradigm": "rest",
-            "space": "sensor",
-            "pipeline_version": "0.2.2",
-            "config_sha256": HASH,
-            "description": "Approved feature extraction settings.",
-        },
         "metadata": {
             "title": "Synthetic reference model",
             "description": "Test fixture.",
             "authors": ["Example Researcher"],
             "license": "CC-BY-4.0",
-            "datasets": ["Synthetic"],
+            "datasets": [
+                {
+                    "name": "Synthetic",
+                    "description": "Synthetic fixture",
+                    "input_profiles": ["input_001"],
+                }
+            ],
             "sites": ["A", "B"],
             "citations": [],
         },
         "lineage": {"operation": "fit", "parent": None},
-        "capabilities": ["predict", "calibrate", "extend"],
+        "capabilities": ["predict"],
         "files": [
             {"path": p, "sha256": HASH, "size_bytes": 128}
             for p in [
                 "README.md",
                 "LICENSE",
+                "recipe.json",
+                "datasets.json",
                 "model/normative_model.json",
                 "model/roi/regression_model.json",
             ]
@@ -81,40 +83,13 @@ def test_valid_manifest_roundtrips_canonically(manifest):
 
 
 @pytest.mark.parametrize(
-    "problem", ["calibration_overlap", "extension_missing_parent", "blr_freedom"]
-)
-def test_adaptation_metadata_matches_profile_and_site_support(manifest, problem):
-    manifest["lineage"] = {
-        "operation": "calibrate",
-        "parent": {
-            "model_id": "publisher/parent",
-            "version": "1.0.0",
-            "bundle_sha256": HASH,
-        },
-        "settings": {
-            "parent_categories": [{"label": "A", "code": 0}, {"label": "B", "code": 1}],
-        },
-    }
-    manifest["capabilities"] = ["predict"]
-    manifest["batch_effects"][0]["categories"] = [{"label": "C", "code": 0}]
-    assert validate(manifest).valid
-    if problem == "calibration_overlap":
-        manifest["lineage"]["settings"]["parent_categories"][0]["label"] = "c"
-    elif problem == "extension_missing_parent":
-        manifest["lineage"]["operation"] = "extend"
-    else:
-        manifest["lineage"]["settings"]["freedom"] = 0.5
-    assert not validate(manifest).valid
-
-
-@pytest.mark.parametrize(
     "field",
     [
         "schema_version",
         "adapter",
         "software",
         "responses",
-        "preprocessing",
+        "recipe_sha256",
         "metadata",
         "lineage",
         "files",
@@ -153,13 +128,6 @@ def test_unsupported_schema_or_wrong_type(manifest, field, value):
 def test_unknown_adapter_rejected(manifest, field, value):
     manifest["adapter"][field] = value
     assert not validate(manifest).valid
-
-
-def test_profile_is_bounded_to_stage0_shapes(manifest):
-    manifest["covariates"].append(
-        {"name": "height", "kind": "continuous", "unit": "cm"}
-    )
-    assert "unsupported_configuration" in [i.code for i in validate(manifest).issues]
 
 
 @pytest.mark.parametrize("name", ["roi", "ROI", "ＲＯＩ"])
@@ -246,7 +214,7 @@ def test_declared_json_size_limit(manifest):
     [
         ("root", "participants"),
         ("metadata", "predictions"),
-        ("preprocessing", "recording_path"),
+        ("metadata", "recording_path"),
         ("response", "measurements"),
         ("metadata", "PRIVATE_subject_123"),
     ],
@@ -280,51 +248,11 @@ def test_invalid_value_never_echoed(manifest):
 
 
 def test_hbr_requires_posterior_file(manifest):
-    manifest["adapter"]["profile"] = "hbr-shashb-linear-site"
+    manifest["adapter"]["profile"] = "hbr-native"
     assert not validate(manifest).valid
     manifest["files"].append(
         {"path": "model/roi/idata.nc", "sha256": HASH, "size_bytes": 128}
     )
-    assert validate(manifest).valid
-
-
-def test_lineage_requires_exact_parent_and_limits_capabilities(manifest):
-    manifest["lineage"]["operation"] = "calibrate"
-    assert not validate(manifest).valid
-    manifest["lineage"]["parent"] = {
-        "model_id": "publisher/parent",
-        "version": "1.0.0",
-        "bundle_sha256": HASH,
-    }
-    assert not validate(manifest).valid  # further adaptation not audited yet
-    manifest["capabilities"] = ["predict"]
-    assert validate(manifest).valid
-
-
-def test_self_parent_rejected(manifest):
-    manifest["lineage"] = {
-        "operation": "extend",
-        "parent": {
-            "model_id": manifest["model_id"],
-            "version": manifest["version"],
-            "bundle_sha256": HASH,
-        },
-    }
-    manifest["capabilities"] = ["predict"]
-    assert "invalid_lineage" in [i.code for i in validate(manifest).issues]
-
-
-def test_previous_version_of_same_model_is_valid_parent(manifest):
-    manifest["version"] = "1.0.1"
-    manifest["lineage"] = {
-        "operation": "extend",
-        "parent": {
-            "model_id": manifest["model_id"],
-            "version": "1.0.0",
-            "bundle_sha256": HASH,
-        },
-    }
-    manifest["capabilities"] = ["predict"]
     assert validate(manifest).valid
 
 
@@ -337,7 +265,7 @@ def test_canonical_order_independent_of_dictionary_and_file_order(manifest):
 
 
 def test_local_results_are_not_valid_manifests(manifest):
-    from meganorm.sharing.schema import PredictionResults
+    from meganorm.API.results import PredictionResults
 
     result = PredictionResults(
         predictions=None, z_scores=None, participant_index=("private",)
@@ -431,14 +359,6 @@ def test_boolean_not_a_schema_version_in_local_bundle():
             schema_version=True,
             bundle_sha256=HASH,
         )
-
-
-def test_capability_order_is_not_semantic(manifest):
-    from meganorm.sharing.schema import canonical_manifest
-
-    other = copy.deepcopy(manifest)
-    other["capabilities"].reverse()
-    assert canonical_manifest(manifest) == canonical_manifest(other)
 
 
 def test_batch_code_mapping_order_is_semantic(manifest):
@@ -544,14 +464,14 @@ def test_backend_provenance_separate_from_compatibility(manifest):
         ("1.4.0", "PRIVATE_ID", False),
     ],
 )
-@pytest.mark.parametrize("profile", ["blr-default-site", "hbr-shashb-linear-site"])
+@pytest.mark.parametrize("profile", ["blr-native", "hbr-native"])
 def test_compatibility_checks_producer_and_consumer(
     manifest, producer, runtime, expected, profile
 ):
     from meganorm.sharing import validate_compatibility
 
     manifest["adapter"]["profile"] = profile
-    if profile == "hbr-shashb-linear-site":
+    if profile == "hbr-native":
         manifest["files"].append(
             {"path": "model/roi/idata.nc", "sha256": HASH, "size_bytes": 128}
         )

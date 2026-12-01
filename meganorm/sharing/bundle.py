@@ -281,10 +281,16 @@ def staged(path, limits, expected_sha256=None):
         yield root, manifest, digest
 
 
-def export_model(
-    model, *, metadata, output_dir, metadata_reviewed=False, limits=DEFAULT_LIMITS
+def _export_model(
+    model,
+    *,
+    metadata,
+    recipe,
+    output_dir,
+    metadata_reviewed=False,
+    limits=DEFAULT_LIMITS,
 ) -> ModelBundle:
-    """Export a supported fitted or adapted native model to ``output_dir/model.zip``.
+    """Export validated pipeline and fitted native state to ``output_dir/model.zip``.
 
     Supply manifest metadata without ``files``; inventory and hashes are generated.
     Affirm review of public labels/text with ``metadata_reviewed=True``. No source
@@ -295,10 +301,6 @@ def export_model(
 
     if metadata_reviewed is not True:
         raise PrivacyError("Review public names and narrative metadata before export.")
-    if getattr(model, "_meganorm_pipeline_recipe", None) is not None:
-        raise NotImplementedError(
-            "Stage 2 pipeline bundle export is not implemented yet; the old exporter cannot discard a captured pipeline recipe."
-        )
     output = Path(output_dir)
     if output.exists() or output.is_symlink():
         raise VersionConflictError("Export destination already exists.")
@@ -310,17 +312,26 @@ def export_model(
             "README.md",
             "LICENSE",
             "model/normative_model.json",
+            "recipe.json",
+            "datasets.json",
         ]
         for response in document["responses"]:
             key = response["storage_key"]
             names.append(f"model/{key}/regression_model.json")
-            if document["adapter"]["profile"] == "hbr-shashb-linear-site":
+            if document["adapter"]["profile"] == "hbr-native":
                 names.append(f"model/{key}/idata.nc")
         document["files"] = [dict(path=n, sha256="0" * 64, size_bytes=1) for n in names]
         manifest = parse_manifest(document)
         compatible(document)
         root = Path(temp) / "payload"
         root.mkdir()
+        from .recipe import validate_recipe, canonical
+
+        validate_recipe(recipe, manifest)
+        (root / "recipe.json").write_bytes(canonical(recipe))
+        (root / "datasets.json").write_bytes(
+            canonical([d.model_dump(mode="json") for d in manifest.metadata.datasets])
+        )
         export_state(model, manifest, root, limits.max_array_bytes)
         (root / "README.md").write_bytes(readme(manifest))
         (root / "LICENSE").write_bytes(license_text(manifest))
@@ -387,19 +398,14 @@ def validate_bundle(
     return ValidationReport()
 
 
-def load_backend(path, *, expected_sha256=None, limits=DEFAULT_LIMITS):
-    """Validate and restore a native backend with prediction output writes disabled.
-
-    Posterior arrays survive temporary-staging cleanup. The native transfer/extend
-    methods still have their own output behavior; the later facade will manage it.
-    """
-    backend, _, _ = _load_bundle(path, expected_sha256=expected_sha256, limits=limits)
-    return backend
-
-
 def _load_bundle(path, *, expected_sha256=None, limits=DEFAULT_LIMITS):
-    """Restore backend, manifest and digest from the same validated snapshot."""
+    """Restore backend, manifest, recipe and digest from one validated snapshot."""
     from .pcn_adapter import restore_backend
 
     with staged(path, limits, expected_sha256) as (root, manifest, digest):
-        return restore_backend(root, manifest, limits.max_array_bytes), manifest, digest
+        return (
+            restore_backend(root, manifest, limits.max_array_bytes),
+            manifest,
+            read_json(root / "recipe.json", limits.max_json_bytes),
+            digest,
+        )

@@ -251,6 +251,7 @@ class _Provenance:
     _dataset_roots: tuple = ()
     _participant_keys: frozenset = frozenset()
     _row_profiles: tuple = ()
+    _dataset_units: tuple = ()
 
     def __repr__(self):
         return "<private pipeline provenance>"
@@ -277,6 +278,18 @@ class _Provenance:
     def overlaps(self, other):
         """Detect known local participants independently of display ID format."""
         return bool(self._participant_keys & other._participant_keys)
+
+    def units_for(self, columns):
+        """Resolve declarations across contributing cohorts without guessing units."""
+        result = {}
+        for column in columns:
+            values = {dict(units).get(column) for _, units in self._dataset_units}
+            if len(values) > 1:
+                raise ValueError(
+                    f"Dataset units are inconsistent or missing for {column!r}."
+                )
+            result[column] = next(iter(values), None)
+        return result
 
 
 def _participant_keys(data, roots):
@@ -377,6 +390,7 @@ def capture_provenance(config, datasets, data, feature_names, *, manifest=None):
         roots,
         _participant_keys(data, roots),
         tuple(row_profiles),
+        tuple((d.name, tuple(sorted(d.units.items()))) for d in datasets),
     )
 
 
@@ -427,6 +441,11 @@ def finish_provenance(snapshot, data, feature_names):
         snapshot._dataset_roots,
         _participant_keys(data, snapshot._dataset_roots),
         snapshot._row_profiles,
+        tuple(
+            (name, units)
+            for name, units in snapshot._dataset_units
+            if "dataset" not in data or name in set(data.dataset)
+        ),
     )
 
 

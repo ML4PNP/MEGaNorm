@@ -24,6 +24,7 @@ from pydantic import (
     field_validator,
     NegativeInt,
     model_validator,
+    ValidationInfo,
 )
 from mne.io.constants import FIFF
 from meganorm.utils.erp import (
@@ -867,16 +868,18 @@ class Config(BaseModel):
         return self
 
     @model_validator(mode="after")
-    def pacellation_checker(self):
-        if not self.parcellation_parc and not self.parcellation_annot_fname:
+    def pacellation_checker(self, info: ValidationInfo):
+        portable = bool(info.context and info.context.get("unbound_pipeline_resources"))
+        if not portable and not self.parcellation_parc and not self.parcellation_annot_fname:
             raise ValueError(
                 "Parcellation should be passed. Otherwise pass a custom parcellation file (.annot)"
             )
         return self
 
     @model_validator(mode="after")
-    def mri_template_check(self):
-        if self.apply_mri_template and not self.freesurfer_template_path:
+    def mri_template_check(self, info: ValidationInfo):
+        portable = bool(info.context and info.context.get("unbound_pipeline_resources"))
+        if not portable and self.apply_mri_template and not self.freesurfer_template_path:
             err_msg = (
                 "In order to apply template MRI for source localization, a path to already freesurfer-preprocessed"
                 "derivatives is necessary"

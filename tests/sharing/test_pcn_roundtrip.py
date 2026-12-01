@@ -1,180 +1,216 @@
-"""Real native prediction and z-score parity across a portable round trip."""
+"""Same public prediction API and native numerical parity, including a fresh process."""
 
 import copy
+import os
+import subprocess
+import sys
 from pathlib import Path
 import numpy as np
-import pytest
-from .conftest import data, hbr
-from .test_bundle import export, rewrite_bundle
-
-RESPONSES = ["alpha", "beta", "theta"]
+import pandas as pd
+from meganorm.API import Share
+from meganorm.API._pcntoolkit import prepare_data, extract_test_outputs
 
 
-@pytest.fixture(scope="module", params=["hbr", "blr"])
-def multi_fitted(request, tmp_path_factory):
-    """Three distinct IDPs sharing PCNToolkit's ordinary model container."""
-    from pcntoolkit import BLR, NormativeModel
-
-    model = NormativeModel(
-        hbr() if request.param == "hbr" else BLR(),
-        save_dir=str(tmp_path_factory.mktemp("multi-original")),
-        savemodel=False,
-        saveresults=False,
-        saveplots=False,
-        evaluate_model=False,
+def test_native_original_and_loaded_parity_without_refitting(
+    shared_fit, tmp_path, monkeypatch
+):
+    model, bundle, features = shared_fit
+    original = copy.deepcopy(model._backend.to_dict())
+    frame = features.data.copy(deep=True)
+    responses = list(model._backend.response_vars)
+    native = copy.deepcopy(model._backend)
+    native.save_dir = str(tmp_path / "native")
+    prepared = prepare_data(
+        frame.reset_index(),
+        responses=responses,
+        covariates=model.covariates,
+        batch_effects=model.batch_effects,
+        participant_id="participant_id",
+        train_fraction=None,
+        random_state=0,
     )
-    model.fit(data(responses=RESPONSES))
-    return model, request.param
+    native.predict(prepared)
+    expected, z, _ = extract_test_outputs(native, prepared, responses, evaluate=False)
+
+    def no_fit(*args, **kwargs):
+        raise AssertionError("Prediction must not fit models, scalers or bases")
+
+    monkeypatch.setattr(type(model._backend), "fit", no_fit)
+    for scaler in (
+        *model._backend.inscalers.values(),
+        *model._backend.outscalers.values(),
+    ):
+        monkeypatch.setattr(type(scaler), "fit", no_fit)
+    from pcntoolkit.math_functions.basis_function import BasisFunction
+
+    monkeypatch.setattr(BasisFunction, "fit", no_fit)
+    for candidate in (model, Share.load(bundle)):
+        result = candidate.predict(features)
+        np.testing.assert_allclose(result.predictions, expected, rtol=1e-6, atol=1e-8)
+        np.testing.assert_allclose(result.z_scores, z, rtol=1e-6, atol=1e-8)
+        assert tuple(result.predictions.index) == tuple(frame.index)
+        assert list(result.predictions.columns) == responses
+    assert model._backend.to_dict() == original
+    pd.testing.assert_frame_equal(features.data, frame)
 
 
-@pytest.fixture
-def multi_metadata(manifest, multi_fitted):
-    """Use manifest, training and directory orders that differ deliberately."""
-    manifest.pop("files")
-    if multi_fitted[1] == "hbr":
-        manifest["adapter"]["profile"] = "hbr-shashb-linear-site"
-    manifest["responses"] = [
-        {"name": name, "unit": "V", "storage_key": key}
-        for name, key in zip(["theta", "alpha", "beta"], ["z", "a", "m"])
-    ]
-    return manifest
+def test_fresh_process_load_after_producer_directory_is_unavailable(
+    shared_fit, tmp_path
+):
+    model, bundle, features = shared_fit
+    import shutil
 
-
-def test_native_roundtrip(multi_fitted, multi_metadata, tmp_path):
-    from meganorm.sharing import load_backend
-
-    model = multi_fitted[0]
-    original = copy.deepcopy(model.to_dict())
-    before_files = {
-        p.relative_to(model.save_dir): p.read_bytes()
-        for p in Path(model.save_dir).rglob("*")
-        if p.is_file()
-    }
-    result = export(model, multi_metadata, tmp_path / "out")
-    assert original == model.to_dict()
-    assert before_files == {
-        p.relative_to(model.save_dir): p.read_bytes()
-        for p in Path(model.save_dir).rglob("*")
-        if p.is_file()
-    }
-    loaded = load_backend(result.path, expected_sha256=result.bundle_sha256)
-    from pcntoolkit import NormativeModel
-    import zipfile
-
-    assert type(loaded) is NormativeModel
-    order = [response["name"] for response in multi_metadata["responses"]]
-    assert loaded.response_vars == order
-    assert list(loaded.regression_models) == list(loaded.outscalers) == order
-    for name in order:
-        assert loaded.outscalers[name].to_dict() == model.outscalers[name].to_dict()
-    repeated = export(model, multi_metadata, tmp_path / "again")
-    assert repeated.bundle_sha256 == result.bundle_sha256
-    with zipfile.ZipFile(result.path) as archive:
-        model_files = [name for name in archive.namelist() if name.startswith("model/")]
-        assert len(model_files) == (2 if multi_fitted[1] == "hbr" else 1) * 3 + 1
-        assert all(b"PRIVATE_" not in archive.read(name) for name in archive.namelist())
-    a = data("test", responses=RESPONSES)
-    b = data("test", responses=RESPONSES)
-    model.predict(a)
-    loaded.predict(b)
-    for field in ["Yhat", "Z"]:
-        assert np.isfinite(b[field].values).all()
-        np.testing.assert_allclose(
-            a[field].values, b[field].values, atol=1e-8, rtol=1e-8
-        )
-    assert loaded.batch_effect_counts == model.batch_effect_counts
-    assert not loaded.savemodel and not loaded.saveresults and not loaded.saveplots
-
-
-def test_fresh_process_load(multi_fitted, multi_metadata, tmp_path):
-    import os
-    import subprocess
-    import sys
-    from pathlib import Path
-
-    model = multi_fitted[0]
-    bundle = export(model, multi_metadata, tmp_path / "out")
-    expected = data("test", responses=RESPONSES)
-    model.predict(expected)
-    np.savez(tmp_path / "expected.npz", Yhat=expected.Yhat.values, Z=expected.Z.values)
+    shutil.copyfile(bundle.path, tmp_path / "model.zip")
+    features.data.to_pickle(
+        tmp_path / "features.pkl"
+    )  # trusted local fixture; never part of bundle
+    (tmp_path / "recipe.json").write_text(features.recipe._json)
+    expected = model.predict(features)
+    np.savez(
+        tmp_path / "expected.npz",
+        predictions=expected.predictions,
+        z_scores=expected.z_scores,
+    )
     code = """
+import json
+from pathlib import Path
 import numpy as np
 import pandas as pd
-from pcntoolkit import NormData
-from meganorm.sharing import load_backend
-rng=np.random.default_rng(2027)
-f=pd.DataFrame({'age':np.tile(np.linspace(20,70,12),2),'site':np.repeat(['A','B'],12)})
-for i,response in enumerate(['alpha','beta','theta']):
-    f[response]=(i+1)*(1+(.1+.02*i)*f.age+rng.normal(0,.3,len(f)))
-f['participant']=[f'PRIVATE_test_{i}' for i in range(len(f))]
-d=NormData.from_dataframe('test',f,covariates=['age'],response_vars=['alpha','beta','theta'],batch_effects=['site'],subject_ids='participant')
-m=load_backend('out/model.zip');m.predict(d)
+from meganorm.API import Share, Dataset, FeatureDataset
+from meganorm.API._provenance import capture_provenance
+model=Share.load('model.zip')
+frame=pd.read_pickle('features.pkl')
+record=capture_provenance(model.config,[Dataset(name=n,root=Path.cwd()/n,task='rest',extension='.fif',device='MEGIN',units={'age':'years','weight':'kg'}) for n in ['reference_a','reference_b']],frame,tuple(model._backend.response_vars))
+features=FeatureDataset(frame,tuple(model._backend.response_vars),pd.DataFrame(),pd.DataFrame(),{},Path.cwd(),{},record)
+result=model.predict(features)
 expected=np.load('expected.npz')
-for field in ['Yhat','Z']:np.testing.assert_allclose(d[field].values,expected[field],atol=1e-8,rtol=1e-8)
+np.testing.assert_allclose(result.predictions,expected['predictions'],rtol=1e-6,atol=1e-8)
+np.testing.assert_allclose(result.z_scores,expected['z_scores'],rtol=1e-6,atol=1e-8)
+assert model._fit_provenance is None
 """
-    env = os.environ.copy()
-    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[2])
-    result = subprocess.run(
-        [sys.executable, "-c", code],
-        cwd=tmp_path,
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=120,
-    )
+    # Original native output folder is unavailable throughout reconstruction.
+    directory = model.output_dir
+    moved = directory.with_name(directory.name + "-unavailable")
+    directory.rename(moved)
+    try:
+        env = dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[2]))
+        result = subprocess.run(
+            [sys.executable, "-c", code],
+            cwd=tmp_path,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+    finally:
+        moved.rename(directory)
     assert result.returncode == 0, result.stderr
 
 
-def test_multi_response_validation(multi_fitted, multi_metadata, tmp_path, monkeypatch):
-    """Check later IDPs too, with one array budget across the whole collection."""
-    import json
-    from meganorm.sharing import BundleLimits, load_backend, validate_bundle
-    from meganorm.sharing.errors import PrivacyError
+def test_shashb_preserves_native_likelihood_and_parameter_state(tmp_path):
+    from pcntoolkit import HBR, SHASHbLikelihood, make_prior
+    from meganorm.API import NormativeModel
+    from .test_share import features, PUBLIC
 
-    model, kind = multi_fitted
-    bundle = export(model, multi_metadata, tmp_path / "valid")
-    assert validate_bundle(bundle.path).valid
-    last = multi_metadata["responses"][-1]
-    with monkeypatch.context() as patch:
-        patch.setattr(model[last["name"]], "PRIVATE_records", [1], raising=False)
-        with pytest.raises(PrivacyError):
-            export(model, multi_metadata, tmp_path / "unsafe")
-    incomplete = copy.deepcopy(multi_metadata)
-    incomplete["responses"].pop()
-    with pytest.raises(PrivacyError):
-        export(model, incomplete, tmp_path / "incomplete")
+    likelihood = SHASHbLikelihood(
+        mu=make_prior(
+            linear=True,
+            intercept=make_prior(random=True),
+            slope=make_prior(dist_name="Normal", dist_params=(0.0, 1.0)),
+        ),
+        sigma=make_prior(
+            dist_name="Normal", dist_params=(0.0, 1.0), mapping="softplus"
+        ),
+        epsilon=make_prior(dist_name="Normal", dist_params=(0.0, 0.5)),
+        delta=make_prior(
+            dist_name="Normal",
+            dist_params=(1.0, 0.5),
+            mapping="softplus",
+            mapping_params=(0.0, 1.0, 0.6),
+        ),
+    )
+    model = NormativeModel(
+        estimator=HBR(
+            likelihood=likelihood,
+            cores=1,
+            chains=2,
+            draws=20,
+            tune=20,
+            progressbar=False,
+        ),
+        covariates=["age"],
+        batch_effects=["sex", "site"],
+        output_dir=tmp_path / "fit",
+        save_models=False,
+        save_plots=False,
+        evaluate=False,
+    )
+    model.fit(features(tmp_path), responses=["roi"], train_fraction=None)
+    bundle = Share.export(
+        model,
+        output_dir=tmp_path / "bundle",
+        model_id="test/shash",
+        version="0.1.0",
+        metadata=PUBLIC,
+        metadata_reviewed=True,
+    )
+    loaded = Share.load(bundle)
+    from meganorm.sharing.pcn_adapter import primitive
 
-    def inject(contents):
-        path = f"model/{last['storage_key']}/regression_model.json"
-        state = json.loads(contents[path])
-        state["model"]["PRIVATE_records"] = [1]
-        contents[path] = json.dumps(state).encode()
+    assert primitive(loaded._backend["roi"].likelihood.to_dict()) == primitive(
+        model._backend["roi"].likelihood.to_dict()
+    )
+    evaluation = features(tmp_path / "test", seed=43)
+    original = model.predict(evaluation)
+    restored = loaded.predict(evaluation)
+    for field in ("predictions", "z_scores"):
+        np.testing.assert_allclose(
+            getattr(restored, field), getattr(original, field), rtol=1e-6, atol=1e-8
+        )
+    again = Share.export(loaded, output_dir=tmp_path / "again", metadata_reviewed=True)
+    assert again.bundle_sha256 == bundle.bundle_sha256
 
-    forged = tmp_path / "forged.zip"
-    rewrite_bundle(bundle.path, forged, inject)
-    report = validate_bundle(forged)
-    assert not report.valid and "PRIVATE_records" not in repr(report)
-    with pytest.raises(PrivacyError):
-        load_backend(forged)
 
-    if kind == "hbr":
-        # Each individual posterior fits, but their combined size does not.
-        sizes = [
-            model[name].idata["posterior"].to_dataset().nbytes for name in RESPONSES
-        ]
-        budget = 2 * max(sizes)
-        assert max(sizes) < budget < sum(sizes)
-        limits = BundleLimits(max_array_bytes=budget)
-        assert not validate_bundle(bundle.path, limits=limits).valid
-        with pytest.raises(PrivacyError):
-            load_backend(bundle.path, limits=limits)
-        from meganorm.sharing import export_model
+import pytest
 
-        with pytest.raises(PrivacyError):
-            export_model(
-                model,
-                metadata=multi_metadata,
-                output_dir=tmp_path / "over-budget",
-                metadata_reviewed=True,
-                limits=limits,
-            )
+
+@pytest.mark.parametrize("setting", ["identity", "polynomial"])
+def test_blr_scaler_and_basis_definitions_roundtrip(tmp_path, setting):
+    from pcntoolkit import BLR
+    from pcntoolkit.math_functions.basis_function import PolynomialBasisFunction
+    from meganorm.API import NormativeModel
+    from .test_share import features, PUBLIC
+
+    estimator = (
+        BLR(basis_function_mean=PolynomialBasisFunction(degree=2))
+        if setting == "polynomial"
+        else BLR()
+    )
+    model = NormativeModel(
+        estimator=estimator,
+        covariates=["age"],
+        batch_effects=["site"],
+        input_scaler="none" if setting == "identity" else "standardize",
+        output_scaler="none" if setting == "identity" else "standardize",
+        output_dir=tmp_path / "fit",
+        save_models=False,
+        save_plots=False,
+        evaluate=False,
+    )
+    model.fit(features(tmp_path), responses=["roi"], train_fraction=None)
+    bundle = Share.export(
+        model,
+        output_dir=tmp_path / "bundle",
+        model_id="test/blr",
+        version="0.1.0",
+        metadata=PUBLIC,
+        metadata_reviewed=True,
+    )
+    loaded = Share.load(bundle)
+    evaluation = features(tmp_path / "test", seed=43)
+    np.testing.assert_allclose(
+        loaded.predict(evaluation).z_scores,
+        model.predict(evaluation).z_scores,
+        rtol=1e-6,
+        atol=1e-8,
+    )

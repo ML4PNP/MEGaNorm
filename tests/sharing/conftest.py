@@ -28,33 +28,7 @@ def data(name="train", responses=("roi",)):
 
 
 def hbr():
-    mu = make_prior(
-        linear=True,
-        intercept=make_prior(random=True),
-        slope=make_prior(dist_name="Normal", dist_params=(0.0, 1.0)),
-    )
-    sigma = make_prior(
-        dist_name="Normal",
-        dist_params=(0.0, 1.0),
-        mapping="softplus",
-        mapping_params=(0.0, 1.0),
-    )
-    eps = make_prior(dist_name="Normal", dist_params=(0.0, 0.5))
-    delta = make_prior(
-        dist_name="Normal",
-        dist_params=(1.0, 0.5),
-        mapping="softplus",
-        mapping_params=(0.0, 1.0, 0.6),
-    )
-    return HBR(
-        likelihood=SHASHbLikelihood(mu, sigma, eps, delta),
-        draws=20,
-        tune=20,
-        chains=2,
-        cores=1,
-        nuts_sampler="pymc",
-        progressbar=False,
-    )
+    return HBR(draws=20, tune=20, chains=2, cores=1, progressbar=False)
 
 
 @pytest.fixture(scope="session", params=["hbr", "blr"])
@@ -75,5 +49,5 @@ def fitted(request, tmp_path_factory):
 def metadata(manifest, fitted):
     manifest.pop("files")
     if fitted[1] == "hbr":
-        manifest["adapter"]["profile"] = "hbr-shashb-linear-site"
+        manifest["adapter"]["profile"] = "hbr-native"
     return manifest

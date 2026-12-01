@@ -10,7 +10,7 @@ from .datasets import Dataset
 from .pipeline import Pipeline
 from .modeling import NormativeModel
 from .results import FeatureDataset, NormativeResults
-from .pretrained import SharedNormativeModel, PredictionResults
+from .results import PredictionResults
 from .sharing import Share
 
 __all__ = [
@@ -26,7 +26,6 @@ __all__ = [
     "NormativeModel",
     "FeatureDataset",
     "NormativeResults",
-    "SharedNormativeModel",
     "Share",
     "PredictionResults",
 ]

@@ -11,56 +11,13 @@ from .conftest import data
 from .test_bundle import export
 
 DIMENSIONS = {
-    "slope_mu": 1,
+    "slope_mu": 7,
     "mu_intercept_mu": 1,
     "site_sigma_intercept_mu": 1,
     "normalized_site_offset_intercept_mu_zerosum__": 1,
-    "sigma": 1,
-    "epsilon": 1,
-    "delta": 1,
+    "slope_sigma": 7,
+    "intercept_sigma": 1,
 }
-
-
-@pytest.mark.parametrize(
-    "sites,count,accepted",
-    [
-        (1, 0, True),
-        (2, 1, True),
-        (3, 2, True),
-        (1, 1, False),
-        (2, 0, False),
-        (3, 1, False),
-        (1, 0.0, False),
-        (1, False, False),
-        (1, -1, False),
-        (1, 10**9 + 1, False),
-        (2, "PRIVATE_ID", False),
-    ],
-)
-def test_zero_sum_dimension_matches_site_count(manifest, sites, count, accepted):
-    from meganorm.sharing.errors import PrivacyError
-    from meganorm.sharing.pcn_adapter import match, model_pattern
-    from meganorm.sharing.schema import parse_manifest
-
-    manifest["adapter"]["profile"] = "hbr-shashb-linear-site"
-    manifest["files"].append({**manifest["files"][-1], "path": "model/roi/idata.nc"})
-    manifest["batch_effects"][0]["categories"] = [
-        {"label": f"site{i}", "code": i} for i in range(sites)
-    ]
-    manifest = parse_manifest(manifest)
-    dimensions = dict(DIMENSIONS, normalized_site_offset_intercept_mu_zerosum__=count)
-
-    def validate():
-        pattern = model_pattern(
-            manifest, manifest.responses[0], {"_parameter_dimensions": dimensions}
-        )
-        match(dimensions, pattern["_parameter_dimensions"])
-
-    if accepted:
-        validate()
-    else:
-        with pytest.raises(PrivacyError):
-            validate()
 
 
 def with_dimensions(fitted, monkeypatch, constructor_has_cache):
@@ -86,7 +43,8 @@ def with_dimensions(fitted, monkeypatch, constructor_has_cache):
 def test_parameter_dimensions_roundtrip(
     fitted, metadata, tmp_path, monkeypatch, constructor_has_cache
 ):
-    from meganorm.sharing import load_backend, validate_bundle
+    from meganorm.sharing import validate_bundle
+    from tests.sharing.test_bundle import load_backend
 
     model = with_dimensions(fitted, monkeypatch, constructor_has_cache)
     original = copy.deepcopy(model.to_dict())

@@ -14,10 +14,8 @@ from __future__ import annotations
 import json
 import re
 import unicodedata
-from dataclasses import dataclass
-from collections.abc import Mapping
 from pathlib import Path
-from typing import TYPE_CHECKING, Annotated, Literal, Protocol
+from typing import Annotated, Literal
 
 from pydantic import (
     AfterValidator,
@@ -38,9 +36,6 @@ from .errors import (
     ValidationIssue,
     ValidationReport,
 )
-
-if TYPE_CHECKING:
-    import pandas as pd
 
 SCHEMA_VERSION = 1
 MAX_ARCHIVE_BYTES = 20 * 1024**3
@@ -155,7 +150,7 @@ class AdapterSpec(_StrictModel):
     name: Literal["pcntoolkit"]
     format_version: int
     pcntoolkit_version: SoftwareVersion
-    profile: Literal["blr-default-site", "hbr-shashb-linear-site"]
+    profile: Literal["blr-native", "hbr-native"]
 
     @field_validator("format_version")
     @classmethod
@@ -184,7 +179,7 @@ class ResponseSpec(_StrictModel):
     """
 
     name: Label
-    unit: Label
+    unit: Label | None = None
     storage_key: Annotated[str, Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")]
     description: Text | None = None
     region: Label | None = None
@@ -215,7 +210,7 @@ def _categories(categories: list[Category]) -> None:
 
 
 class CovariateSpec(_StrictModel):
-    """Describe a predictor as continuous with units or categorical with codes.
+    """Describe a continuous predictor with optional Dataset units or category codes.
 
     This type defines metadata; accepted combinations of predictors are further
     restricted by the selected bundle profile.
@@ -228,12 +223,10 @@ class CovariateSpec(_StrictModel):
 
     @model_validator(mode="after")
     def _definition(self) -> CovariateSpec:
-        """Require units for continuous predictors and encodings for categorical ones."""
+        """Keep continuous measurement metadata separate from categorical encodings."""
         if self.kind == "continuous":
-            if self.unit is None or self.categories is not None:
-                raise ValueError(
-                    "Continuous covariates require a unit and no categories."
-                )
+            if self.categories is not None:
+                raise ValueError("Continuous covariates cannot declare categories.")
         else:
             if self.unit is not None or self.categories is None:
                 raise ValueError(
@@ -256,28 +249,22 @@ class BatchSpec(_StrictModel):
         return self
 
 
-class PreprocessingSpec(_StrictModel):
-    """Record the feature-extraction contract and configuration fingerprint.
+class DatasetDescription(_StrictModel):
+    """Explicitly reviewed public cohort description, without participant records."""
 
-    Source-space features require an atlas. The fingerprint describes approved
-    preprocessing configuration, not participant data or an analysis directory.
-    """
-
-    modality: Literal["EEG", "MEG"]
-    paradigm: Literal["rest", "task"]
-    space: Literal["sensor", "source"]
-    pipeline_version: SoftwareVersion
-    config_sha256: SHA256
+    name: Label
+    role: Literal["training", "evaluation"] = "training"
     description: Text
-    reference: Label | None = None
-    atlas: Label | None = None
+    input_profiles: list[Label]
+    citations: list[Text] = Field(default_factory=list)
 
-    @model_validator(mode="after")
-    def _atlas(self) -> PreprocessingSpec:
-        """Require atlas metadata when features are defined in source space."""
-        if self.space == "source" and self.atlas is None:
-            raise ValueError("Source-space features require an atlas definition.")
-        return self
+
+class ResourceDescription(_StrictModel):
+    """Public identity for a captured content digest; never a local binding."""
+
+    identifier: Text
+    version: Label
+    citations: list[Text] = Field(default_factory=list)
 
 
 class PublicationMetadata(_StrictModel):
@@ -291,7 +278,7 @@ class PublicationMetadata(_StrictModel):
     description: Text
     authors: Annotated[list[Label], Field(min_length=1, max_length=100)]
     license: Label
-    datasets: Annotated[list[Label], Field(max_length=1000)] = Field(
+    datasets: Annotated[list[DatasetDescription], Field(max_length=1000)] = Field(
         default_factory=list
     )
     sites: Annotated[list[Label], Field(max_length=1000)] = Field(default_factory=list)
@@ -299,7 +286,7 @@ class PublicationMetadata(_StrictModel):
         default_factory=list
     )
 
-    @field_validator("authors", "datasets", "sites", "citations")
+    @field_validator("authors", "sites", "citations")
     @classmethod
     def _entries(cls, values: list[str]) -> list[str]:
         """Reject blank, malformed, or normalized duplicate metadata entries."""
@@ -354,49 +341,11 @@ class ParentReference(_StrictModel):
     source: SourceReference | None = None
 
 
-class AdaptationSettings(_StrictModel):
-    """Record the audited native options and original site's encoding."""
-
-    parent_categories: list[Category]
-    freedom: Annotated[float, Field(gt=0)] | None = None
-    n_synth_samples: Annotated[int, Field(gt=0, le=10**9)] | None = None
-
-    @model_validator(mode="after")
-    def _definition(self) -> AdaptationSettings:
-        _categories(self.parent_categories)
-        return self
-
-
 class LineageSpec(_StrictModel):
-    """Distinguish original fitting from calibration or extension of a parent."""
+    """Only original fits are portable in this stage."""
 
-    operation: Literal["fit", "calibrate", "extend"]
-    parent: ParentReference | None
-    settings: AdaptationSettings | None = Field(
-        default=None, exclude_if=lambda value: value is None
-    )
-
-    @model_validator(mode="after")
-    def _parent(self) -> LineageSpec:
-        """Require a parent for adaptation and prohibit one for an original fit."""
-        if (self.operation == "fit") != (self.parent is None):
-            raise PydanticCustomError(
-                "invalid_lineage",
-                "Adaptations require a parent; original fits must not declare one.",
-            )
-        if self.settings is not None:
-            if (
-                self.operation == "fit"
-                or (
-                    self.operation == "calibrate"
-                    and self.settings.n_synth_samples is not None
-                )
-                or (self.operation == "extend" and self.settings.freedom is not None)
-            ):
-                raise PydanticCustomError(
-                    "invalid_lineage", "Settings must match the adaptation method."
-                )
-        return self
+    operation: Literal["fit"]
+    parent: None
 
 
 class FileEntry(_StrictModel):
@@ -435,6 +384,7 @@ class BundleManifest(_StrictModel):
     Use ``parse_manifest`` for sanitized errors on external input.
     """
 
+    format: Literal["meganorm-pipeline"]
     schema_version: int
     model_id: ModelId
     version: ReleaseVersion
@@ -442,8 +392,10 @@ class BundleManifest(_StrictModel):
     software: SoftwareSpec
     responses: Annotated[list[ResponseSpec], Field(min_length=1)]
     covariates: Annotated[list[CovariateSpec], Field(min_length=1)]
-    batch_effects: Annotated[list[BatchSpec], Field(min_length=1)]
-    preprocessing: PreprocessingSpec
+    batch_effects: list[BatchSpec]
+    participant_id: Label = "participant_id"
+    recipe_sha256: SHA256
+    resources: dict[str, ResourceDescription] = Field(default_factory=dict)
     metadata: PublicationMetadata
     lineage: LineageSpec
     capabilities: list[Capability]
@@ -465,77 +417,38 @@ class BundleManifest(_StrictModel):
         _unique([f.name for f in self.responses + self.covariates + self.batch_effects])
         _unique([f.storage_key for f in self.responses])
         _unique([f.path for f in self.files], "duplicate_path")
-        if (
-            len(self.covariates) != 1
-            or len(self.batch_effects) != 1
-            or self.covariates[0].kind != "continuous"
-        ):
+        if any(c.kind != "continuous" for c in self.covariates):
             raise PydanticCustomError(
                 "unsupported_configuration",
-                "The current profiles require one or more responses, one continuous covariate and one site batch.",
+                "Use continuous covariates and categorical batch effects.",
             )
-        parent = self.lineage.parent
-        if parent and (parent.model_id, parent.version) == (
-            self.model_id,
-            self.version,
-        ):
-            raise PydanticCustomError(
-                "invalid_lineage", "A release cannot be its own parent."
+        if self.participant_id in {
+            f.name for f in self.responses + self.covariates + self.batch_effects
+        }:
+            raise ValueError(
+                "Participant identity must be distinct from model measurements."
             )
-        if (
-            parent
-            and isinstance(parent.source, HuggingFaceReference)
-            and parent.source.repo_id != parent.model_id
-        ):
-            raise PydanticCustomError(
-                "invalid_lineage",
-                "Parent repository identity must agree with its model identity.",
-            )
-        settings = self.lineage.settings
-        if settings is not None:
-            parent_sites = {c.label for c in settings.parent_categories}
-            child_sites = {c.label for c in self.batch_effects[0].categories}
-            if (
-                (
-                    self.lineage.operation == "calibrate"
-                    and {_key(label) for label in parent_sites}
-                    & {_key(label) for label in child_sites}
-                )
-                or (
-                    self.lineage.operation == "extend"
-                    and not parent_sites < child_sites
-                )
-                or (
-                    self.adapter.profile == "blr-default-site"
-                    and settings.freedom is not None
-                )
-            ):
-                raise PydanticCustomError(
-                    "invalid_lineage",
-                    "Adaptation settings must match the profile and supported sites.",
-                )
-        expected = (
-            {"predict", "calibrate", "extend"}
-            if self.lineage.operation == "fit"
-            else {"predict"}
-        )
-        if (
-            len(self.capabilities) != len(set(self.capabilities))
-            or set(self.capabilities) != expected
-        ):
+        if self.capabilities != ["predict"]:
             raise PydanticCustomError(
                 "invalid_capabilities",
-                "Capabilities must match the audited operation/profile.",
+                "Only prediction is implemented for pipeline bundles.",
             )
-        expected_files = {"README.md", "LICENSE", "model/normative_model.json"}
+        _unique([d.name for d in self.metadata.datasets])
+        expected_files = {
+            "README.md",
+            "LICENSE",
+            "recipe.json",
+            "datasets.json",
+            "model/normative_model.json",
+        }
         for response in self.responses:
             expected_files.add(f"model/{response.storage_key}/regression_model.json")
-            if self.adapter.profile == "hbr-shashb-linear-site":
+            if self.adapter.profile == "hbr-native":
                 expected_files.add(f"model/{response.storage_key}/idata.nc")
         if {f.path for f in self.files} != expected_files:
             raise PydanticCustomError(
                 "invalid_inventory",
-                "File inventory must exactly match the selected adapter profile.",
+                "File inventory must exactly match the pipeline format.",
             )
         if sum(f.size_bytes for f in self.files) > MAX_EXTRACTED_BYTES:
             raise PydanticCustomError(
@@ -604,80 +517,6 @@ class FetchedModel(_StrictModel):
     lock_receipt: Path
 
 
-@dataclass
-class PredictionResults:
-    """Contain local predictions, z-scores, and their participant ordering.
-
-    These analysis outputs are deliberately excluded from publication metadata.
-    This dataclass does not enforce DataFrame alignment; the prediction layer
-    must validate it.
-    """
-
-    predictions: pd.DataFrame | None
-    z_scores: pd.DataFrame | None
-    participant_index: tuple[object, ...]
-
-
-class SharedNormativeModel(Protocol):
-    """Typing contract only; the executable facade belongs to Stages 3–4."""
-
-    capabilities: tuple[str, ...]
-
-    @classmethod
-    def load(cls, path: Path) -> SharedNormativeModel:
-        """Contract for restoring a validated local bundle; no implementation here."""
-        ...
-
-    def predict(
-        self,
-        data: object,
-        *,
-        units: Mapping[str, str],
-        participant_id: str = "participant_id",
-        output_dir: Path | None = None,
-    ) -> PredictionResults:
-        """Contract for computing local participant outputs from supplied data."""
-        ...
-
-    def calibrate(
-        self,
-        data: object,
-        *,
-        units: Mapping[str, str],
-        output_dir: Path,
-        model_id: str,
-        version: str,
-        metadata: dict | None = None,
-        metadata_reviewed: bool = False,
-        participant_id: str = "participant_id",
-        freedom: float = 1.0,
-    ) -> SharedNormativeModel:
-        """Contract for producing a calibrated child without modifying its parent."""
-        ...
-
-    def extend(
-        self,
-        data: object,
-        *,
-        units: Mapping[str, str],
-        output_dir: Path,
-        model_id: str,
-        version: str,
-        metadata: dict | None = None,
-        metadata_reviewed: bool = False,
-        participant_id: str = "participant_id",
-        n_synth_samples: int | None = None,
-    ) -> SharedNormativeModel:
-        """Contract for producing an extended child without modifying its parent."""
-        ...
-
-    def export(
-        self, *, output_dir: Path, metadata_reviewed: bool = False
-    ) -> ModelBundle:
-        """Contract for re-exporting the same model identity and lineage."""
-        ...
-
-
 _MESSAGES = {
     IssueCode.INVALID_DOCUMENT: "Supply a manifest object containing only declared metadata.",
     IssueCode.MISSING_FIELD: "Supply the required field.",
@@ -685,7 +524,7 @@ _MESSAGES = {
     IssueCode.INVALID_VALUE: "Use the declared field type, format, and permitted values.",
     IssueCode.UNSUPPORTED_SCHEMA: "Use a supported bundle schema version.",
     IssueCode.UNSUPPORTED_ADAPTER: "Use the audited PCNToolkit version, profile, and adapter format.",
-    IssueCode.UNSUPPORTED_CONFIGURATION: "This adapter supports one or more responses, one continuous covariate, and one site batch.",
+    IssueCode.UNSUPPORTED_CONFIGURATION: "Use supported native definitions and continuous covariates.",
     IssueCode.DUPLICATE_NAME: "Names must be distinct across roles, case, and Unicode equivalents.",
     IssueCode.DUPLICATE_PATH: "File paths must be distinct across case and Unicode equivalents.",
     IssueCode.UNSAFE_PATH: "Use relative portable paths without reserved components.",
@@ -704,9 +543,9 @@ _SAFE_FIELDS = {
         CovariateSpec,
         BatchSpec,
         Category,
-        PreprocessingSpec,
+        DatasetDescription,
+        ResourceDescription,
         PublicationMetadata,
-        AdaptationSettings,
         LineageSpec,
         ParentReference,
         HuggingFaceReference,

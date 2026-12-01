@@ -78,19 +78,3 @@ def test_known_local_state_excluded(fitted, metadata, tmp_path):
     result = export(model, metadata, tmp_path / "out")
     with zipfile.ZipFile(result.path) as z:
         assert all(b"PRIVATE_ID" not in z.read(n) for n in z.namelist())
-
-
-def test_adapted_profile_not_silently_exported(fitted, metadata, tmp_path):
-    from meganorm.sharing.errors import CompatibilityError
-
-    metadata["lineage"] = {
-        "operation": "calibrate",
-        "parent": {
-            "model_id": "parent/model",
-            "version": "1.0.0",
-            "bundle_sha256": "a" * 64,
-        },
-    }
-    metadata["capabilities"] = ["predict"]
-    with pytest.raises(CompatibilityError):
-        export(fitted[0], metadata, tmp_path / "out")
