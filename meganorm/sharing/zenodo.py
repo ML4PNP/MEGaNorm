@@ -39,6 +39,7 @@ from .errors import (
     VersionConflictError,
 )
 from .schema import (
+    SCHEMA_VERSION,
     ModelBundle,
     HuggingFaceReference,
     ModelId,
@@ -1179,6 +1180,6 @@ class ZenodoTransport:
             path=output / "model.zip",
             model_id=record.model_id,
             version=record.version,
-            schema_version=1,
+            schema_version=SCHEMA_VERSION,
             bundle_sha256=expected,
         )

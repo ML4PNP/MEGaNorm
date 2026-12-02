@@ -121,3 +121,24 @@ When detected after processing starts, diagnostic reports mark the run rejected
 and report zero usable collected rows. Ordinary recording failures retain the
 existing reporting behavior. A successful FeatureDataset captures the actual
 local run; model prediction checks its provenance again.
+
+Provenance after transfer and extension
+---------------------------------------
+
+``model.transfer(features, output_dir=...)`` and ``model.extend(features,
+output_dir=...)`` return independent fitted models. Each child inherits the
+reference scientific recipe and preserves local resource bindings from the
+compatible feature extraction. Its private fitting provenance separately records
+the actual local FeatureDataset and fitting participants. Generated reference
+observations used by extension are never represented as extracted recordings.
+
+Known fitting membership is retained privately across local updates, allowing
+overlap checks without treating unrelated cohorts with the same local numbering
+as the same people. These records and identifiers are excluded from export.
+After loading a public bundle, producer membership is unavailable.
+
+Portable lineage contains only the immediate released parent's ID/version and
+bundle checksum, the operation, and its essential settings. A new child must
+capture that release before adaptation, and must use its own release identity.
+The child remains usable without the parent's files. See :doc:`model_sharing`
+for the complete extraction, adaptation, independent evaluation and sharing flow.

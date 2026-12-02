@@ -159,6 +159,7 @@ def bundle(native_model, manifest, tmp_path):
 
     manifest.pop("files")
     manifest["adapter"]["profile"] = "hbr-native"
+    manifest["capabilities"] = ["predict", "transfer", "extend"]
     return export_model(
         native_model,
         metadata=manifest,
@@ -563,6 +564,7 @@ def test_namespace_access_is_decided_by_the_provider(
 
     manifest.pop("files")
     manifest["adapter"]["profile"] = "hbr-native"
+    manifest["capabilities"] = ["predict", "transfer", "extend"]
     manifest["model_id"] = service.repo_id = f"{namespace}/example"
     service.allow_write = allowed
     bundle = export_model(

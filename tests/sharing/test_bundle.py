@@ -230,7 +230,7 @@ def test_duplicate_manifest_keys(fitted, metadata, tmp_path):
             content = src.read(info)
             if info.filename == "manifest.json":
                 content = content.replace(
-                    b'"schema_version":1', b'"schema_version":1,"schema_version":1'
+                    b'"schema_version":2', b'"schema_version":2,"schema_version":2'
                 )
             dst.writestr(info, content)
     assert not validate_bundle(bad).valid

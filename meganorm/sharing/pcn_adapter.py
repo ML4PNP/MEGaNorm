@@ -194,16 +194,31 @@ def prior_pattern(
         if dist not in {"Normal", "Gamma", "HalfNormal", "LogNormal", "Uniform"}:
             reject()
         count = 1 if dist == "HalfNormal" else 2
-        pattern.update(dist_name=dist, dist_params=[NUMBER] * count)
+        params = state.get("dist_params")
+        vector = type(params) is list and any(type(p) is list for p in params)
+        if vector:
+            if (
+                not fitted
+                or manifest.lineage.operation != "transfer"
+                or not dims
+                or len(dims) != 1
+                or dims[0] not in coords
+                or not dims[0].endswith("_covariates")
+            ):
+                reject()
+            parameter = [NUMBER] * len(coords[dims[0]])
+        else:
+            parameter = NUMBER
+        pattern.update(dist_name=dist, dist_params=[parameter] * count)
         match(state, pattern)
-        pars = state["dist_params"]
+        pars = np.asarray(state["dist_params"])
         if (
             dist in {"Normal", "LogNormal"}
-            and pars[1] <= 0
+            and np.any(pars[1] <= 0)
             or dist in {"Gamma", "HalfNormal"}
-            and min(pars) <= 0
+            and np.any(pars <= 0)
             or dist == "Uniform"
-            and pars[0] >= pars[1]
+            and np.any(pars[0] >= pars[1])
         ):
             reject()
         variables[name] = ("chain", "draw", *(dims or []))
@@ -426,6 +441,55 @@ def normalized_model(state, name):
     return result
 
 
+def fitted_state_digest(model):
+    """Private release-receipt check; ignore output locations and lazy caches.
+
+    This digest is never exported. It prevents a released wrapper whose native
+    model was subsequently changed from claiming that release as its parent.
+    """
+    digest = hashlib.sha256()
+
+    def metadata(value):
+        digest.update(
+            json.dumps(
+                primitive(value), sort_keys=True, separators=(",", ":"), allow_nan=False
+            ).encode()
+        )
+
+    def regression(value, name):
+        state = normalized_model(value.to_dict(), name)
+        state.pop("_parameter_dimensions", None)
+        return state
+
+    top = primitive(model.to_dict())
+    for key in (
+        "name",
+        "save_dir",
+        "savemodel",
+        "saveresults",
+        "saveplots",
+        "evaluate_model",
+    ):
+        top.pop(key, None)
+    top["template_regression_model"] = regression(
+        model.template_regression_model, "template"
+    )
+    metadata(top)
+    for name in model.response_vars:
+        metadata(regression(model[name], name))
+        metadata(model.outscalers[name].to_dict())
+        if hasattr(model[name], "idata"):
+            posterior = model[name].idata["posterior"].to_dataset()
+            for key in sorted(posterior.coords):
+                array = posterior.coords[key]
+                metadata([key, list(array.dims), array.values.tolist()])
+            for key in sorted(posterior.data_vars):
+                array = posterior[key]
+                metadata([key, list(array.dims), list(array.shape), str(array.dtype)])
+                digest.update(np.ascontiguousarray(array.values).tobytes())
+    return digest.hexdigest()
+
+
 def validate_shared_state(top, manifest):
     covariates = [c.name for c in manifest.covariates]
     ranges = {c: {"min": NUMBER, "max": NUMBER} for c in covariates}
@@ -636,6 +700,42 @@ def _native_types(regression):
         basis(regression.basis_function_var)
     else:
         reject()
+
+
+def validate_adaptation_state(model):
+    """Check the existing HBR profile before local adaptation, without exporting."""
+    from types import SimpleNamespace
+    from pcntoolkit import HBR
+
+    if type(model.template_regression_model) is not HBR:
+        raise CompatibilityError(
+            "Transfer and extension currently support HBR models only."
+        )
+    description = SimpleNamespace(
+        adapter=SimpleNamespace(profile="hbr-native"),
+        covariates=list(model.covariates),
+        batch_effects=[
+            SimpleNamespace(
+                name=name,
+                categories=[
+                    SimpleNamespace(label=label, code=i)
+                    for i, label in enumerate(labels)
+                ],
+            )
+            for name, labels in model.unique_batch_effects.items()
+        ],
+        lineage=SimpleNamespace(operation="fit"),
+    )
+    for name, regression in [
+        (None, model.template_regression_model),
+        *model.regression_models.items(),
+    ]:
+        _native_types(regression)
+        model_pattern(
+            description,
+            SimpleNamespace(name=name) if name is not None else None,
+            normalized_model(regression.to_dict(), name or "template"),
+        )
 
 
 def export_state(model, manifest, root, max_bytes):

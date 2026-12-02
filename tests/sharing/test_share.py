@@ -2,7 +2,6 @@
 
 import copy
 import json
-from pathlib import Path
 import zipfile
 import numpy as np
 import pandas as pd
@@ -74,7 +73,12 @@ def test_bundle_owns_complete_recipe_and_safe_public_metadata(shared_fit):
     assert type(loaded) is NormativeModel and loaded.is_fitted
     assert loaded.recipe == model.recipe and loaded.units == model.units
     assert loaded._fit_provenance is None
-    assert loaded.capabilities == ("predict",)
+    expected = (
+        ("predict", "transfer", "extend")
+        if type(model.estimator) is HBR
+        else ("predict",)
+    )
+    assert loaded.capabilities == model.capabilities == expected
     with zipfile.ZipFile(bundle.path) as archive:
         assert {"recipe.json", "datasets.json"} <= set(archive.namelist())
         assert all(b"PRIVATE_" not in archive.read(n) for n in archive.namelist())

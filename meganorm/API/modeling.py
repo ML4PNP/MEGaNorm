@@ -23,6 +23,7 @@ from ._provenance import (
     validate_model_values,
     _FitProvenance,
     _PipelineContract,
+    _known_ids,
 )
 from meganorm.sharing.versions import capture_runtime_versions
 
@@ -137,6 +138,12 @@ class NormativeModel:
         self._units = {}
         self._manifest = None
         self._bundle_sha256 = None
+        self._release_json = None
+        self._release_state_digest = None
+        self._resource_descriptions = {}
+        self._lineage_json = json.dumps(
+            dict(operation="fit", parent=None, n_synth_samples=None)
+        )
 
     @property
     def is_fitted(self):
@@ -248,11 +255,15 @@ class NormativeModel:
             raise ValueError("Training and held-out Dataset units must match.")
         for source, record in ((data, provenance), (test_data, test_provenance)):
             if record is not None:
-                identity = (
-                    [self.participant_id]
-                    if self.participant_id in source.data.columns
-                    else []
-                )
+                identity = [
+                    name
+                    for name in (
+                        self.participant_id,
+                        "dataset",
+                        "source_participant_id",
+                    )
+                    if name in source.data.columns
+                ]
                 record.validate(
                     source.data, source.feature_names, [*columns, *identity]
                 )
@@ -271,6 +282,7 @@ class NormativeModel:
                     "Training and test participant IDs overlap in local pipeline provenance."
                 )
         frame, excluded = self._normalize(data, responses)
+        source_train_ids = {index: index for index in frame.index}
         test_frame, test_excluded = (
             self._normalize(test_data, responses)
             if test_data is not None
@@ -286,6 +298,10 @@ class NormativeModel:
             from ._cohorts import _qualified
 
             frame.index = frame.index.map(lambda value: _qualified("train", value))
+            source_train_ids = {
+                _qualified("train", key): value
+                for key, value in source_train_ids.items()
+            }
             test_frame.index = test_frame.index.map(
                 lambda value: _qualified("test", value)
             )
@@ -464,6 +480,26 @@ class NormativeModel:
             provenance,
             test_provenance,
             tuple((str(index), row.split) for index, row in participants.iterrows()),
+            (
+                provenance.fitting_keys(
+                    data.data,
+                    self.participant_id,
+                    [source_train_ids[index] for index in train_ids],
+                )
+                if provenance
+                else frozenset()
+            ),
+            frozenset().union(
+                *[
+                    _known_ids(
+                        source.data if isinstance(source, FeatureDataset) else source,
+                        self.participant_id,
+                    )
+                    for source in (data, test_data)
+                    if source is not None
+                ]
+            ),
+            frozenset(source_train_ids[index] for index in train_ids),
         )
         return NormativeResults(
             model,
@@ -481,6 +517,60 @@ class NormativeModel:
             provenance,
         )
 
+    @classmethod
+    def _from_fitted(
+        cls,
+        backend,
+        *,
+        provenance,
+        runtime,
+        units,
+        participant_id,
+        name,
+        output_dir=None,
+        evaluate=False,
+        save_models=False,
+        save_plots=False,
+    ):
+        """One construction boundary for loaded and newly adapted native models."""
+        model = object.__new__(cls)
+        model.estimator = copy.deepcopy(backend.template_regression_model)
+        model.covariates = tuple(backend.covariates)
+        model.batch_effects = tuple(backend.unique_batch_effects)
+        model.output_dir, model.name = output_dir, name
+        model.participant_id = participant_id
+        model.input_scaler, model.output_scaler = backend.inscaler, backend.outscaler
+        model.evaluate, model.save_models, model.save_plots = (
+            evaluate,
+            save_models,
+            save_plots,
+        )
+        model.missing = "raise"
+        model._fitted, model._backend = True, backend
+        model._provenance, model._training_runtime = provenance, runtime
+        if provenance is not None:
+            backend._meganorm_pipeline_recipe = provenance.recipe
+        model._fit_contract = json.dumps(
+            dict(
+                participant_id=participant_id,
+                covariates=list(model.covariates),
+                batch_effects=list(model.batch_effects),
+                responses=list(backend.response_vars),
+                input_scaler=backend.inscaler,
+                output_scaler=backend.outscaler,
+            )
+        )
+        model._units = dict(units)
+        model._fit_provenance = model._manifest = model._bundle_sha256 = (
+            model._release_json
+        ) = None
+        model._resource_descriptions = {}
+        model._release_state_digest = None
+        model._lineage_json = json.dumps(
+            dict(operation="fit", parent=None, n_synth_samples=None)
+        )
+        return model
+
     def _validate_fitted_contract(self):
         contract = json.loads(self._fit_contract)
         backend = self._backend
@@ -493,6 +583,8 @@ class NormativeModel:
             or list(backend.unique_batch_effects) != contract["batch_effects"]
             or backend.inscaler != contract["input_scaler"]
             or backend.outscaler != contract["output_scaler"]
+            or self.input_scaler != contract["input_scaler"]
+            or self.output_scaler != contract["output_scaler"]
         ):
             raise ValueError("Fitted model definitions changed after fitting.")
 
@@ -508,13 +600,95 @@ class NormativeModel:
 
     @property
     def bundle_sha256(self):
-        """Digest retained when loading a portable model."""
+        """Digest of the most recently exported or loaded release."""
         return self._bundle_sha256
 
     @property
     def capabilities(self):
         """Operations implemented for the current fitted model."""
-        return ("predict",) if self.is_fitted else ()
+        from meganorm.sharing.errors import SharingError
+        from meganorm.sharing.pcn_adapter import validate_adaptation_state
+        from meganorm.sharing.schema import model_capabilities
+
+        if not self.is_fitted:
+            return ()
+        operation = json.loads(self._lineage_json)["operation"]
+        if operation == "transfer":
+            return ("predict",)
+        try:
+            validate_adaptation_state(self._backend)
+        except SharingError:
+            return ("predict",)
+        return model_capabilities(
+            "hbr-native", operation, has_batches=bool(self.batch_effects)
+        )
+
+    def transfer(self, data, *, output_dir):
+        """Adapt an HBR reference to local participants using reference-informed priors.
+
+        Return an independent NormativeModel for local prediction and sharing.
+        Keep the reference processing Config, scalers and fitted basis functions.
+        Pipeline models require compatible FeatureDataset input. All responses
+        must be present and finite; no rows are dropped. Use a new directory and
+        separate participants for evaluation. Transferred models cannot be
+        transferred or extended again in the alpha interface.
+        """
+        from ._adaptation import adapt_model
+
+        return adapt_model(self, data, output_dir=output_dir, operation="transfer")
+
+    def extend(self, data, *, output_dir, n_synth_samples=None):
+        """Extend an HBR reference using local and generated reference observations.
+
+        Return a new NormativeModel with the same processing recipe. PCNToolkit
+        synthesizes reference observations and refits scalers, bases and model
+        on their combination with local participants. The default synthetic
+        count is the parent's fitted-observation count. An explicit positive
+        count changes the balance of reference and local data. The resulting
+        model must retain all parent and local batch categories.
+        """
+        from ._adaptation import adapt_model
+
+        return adapt_model(
+            self,
+            data,
+            output_dir=output_dir,
+            operation="extend",
+            n_synth_samples=n_synth_samples,
+        )
+
+    def _validated_input(self, data, operation):
+        """Shared fitted recipe, measurement and response boundary; no filtering."""
+        if not self.is_fitted:
+            raise RuntimeError(f"Fit or load a model before {operation}.")
+        self._validate_fitted_contract()
+        responses = tuple(self._backend.response_vars)
+        required = [*self.covariates, *self.batch_effects, *responses]
+        if self.recipe is not None:
+            if not isinstance(data, FeatureDataset) or data._provenance is None:
+                raise ValueError(
+                    f"{operation.capitalize()} requires a FeatureDataset with pipeline provenance."
+                )
+            require_compatible_recipes(self.recipe, data.recipe)
+            identity = [
+                name
+                for name in (self.participant_id, "dataset", "source_participant_id")
+                if name in data.data.columns
+            ]
+            data._provenance.validate(
+                data.data, data.feature_names, [*required, *identity]
+            )
+            if data._provenance.units_for(self.covariates) != self._units:
+                raise ValueError(
+                    f"{operation.capitalize()} Dataset units must match the fitted measurement units."
+                )
+        if not isinstance(data, (FeatureDataset, pd.DataFrame)):
+            raise TypeError("data must be a FeatureDataset or DataFrame.")
+        frame = normalize_ids(
+            data.data if isinstance(data, FeatureDataset) else data, self.participant_id
+        )
+        validate_model_values(frame, (*self.covariates, *responses), self.batch_effects)
+        return frame[required].copy()
 
     def predict(self, data, *, output_dir=None):
         """Predict and calculate z-scores without refitting or changing model state.
@@ -525,43 +699,15 @@ class NormativeModel:
         are rejected. Returns PredictionResults in input participant order and
         fitted response order. An optional new local directory receives CSVs.
         """
-        if not self.is_fitted:
-            raise RuntimeError("Fit or load a model before prediction.")
-        self._validate_fitted_contract()
+        frame = self._validated_input(data, "prediction")
         responses = tuple(self._backend.response_vars)
-        required = [*self.covariates, *self.batch_effects, *responses]
-        if self.recipe is not None:
-            if not isinstance(data, FeatureDataset) or data._provenance is None:
-                raise ValueError(
-                    "Prediction requires a FeatureDataset with pipeline provenance."
-                )
-            require_compatible_recipes(self.recipe, data.recipe)
-            identity = (
-                [self.participant_id]
-                if self.participant_id in data.data.columns
-                else []
-            )
-            data._provenance.validate(
-                data.data, data.feature_names, [*required, *identity]
-            )
-            if data._provenance.units_for(self.covariates) != self._units:
-                raise ValueError(
-                    "Prediction Dataset units must match the fitted measurement units."
-                )
-        if not isinstance(data, (FeatureDataset, pd.DataFrame)):
-            raise TypeError("data must be a FeatureDataset or DataFrame.")
-        frame = normalize_ids(
-            data.data if isinstance(data, FeatureDataset) else data, self.participant_id
-        )
-        validate_model_values(frame, (*self.covariates, *responses), self.batch_effects)
-        frame = frame[required].copy()
         for name, labels in self._backend.unique_batch_effects.items():
             if (
                 frame[name].isna().any()
                 or not frame[name].astype(str).isin(labels).all()
             ):
                 raise ValueError(
-                    "Unknown batch categories require calibration before prediction."
+                    "Unknown batch categories require transfer or extension before prediction."
                 )
         output = Path(output_dir).expanduser() if output_dir is not None else None
         if output is not None and (output.exists() or output.is_symlink()):

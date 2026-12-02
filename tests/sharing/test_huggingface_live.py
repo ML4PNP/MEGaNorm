@@ -46,6 +46,7 @@ def test_live_synthetic_versions_and_read_only_denial(manifest, tmp_path):
     metadata = copy.deepcopy(manifest)
     metadata.pop("files")
     metadata["adapter"]["profile"] = "hbr-native"
+    metadata["capabilities"] = ["predict", "transfer", "extend"]
     metadata["model_id"] = repo_id
     metadata["metadata"]["title"] = "MEGaNorm synthetic transport test"
     base = time.time_ns()

@@ -170,6 +170,20 @@ def test_shashb_preserves_native_likelihood_and_parameter_state(tmp_path):
     again = Share.export(loaded, output_dir=tmp_path / "again", metadata_reviewed=True)
     assert again.bundle_sha256 == bundle.bundle_sha256
 
+    # Reuse this fitted SHASHb fixture to cover transfer without another base fit.
+    from API.test_adaptation import local_features, export_child, assert_roundtrip
+
+    local = local_features(tmp_path / "local", loaded)
+    child = loaded.transfer(local, output_dir=tmp_path / "local-model")
+    child_bundle = export_child(child, tmp_path / "local-bundle", "shash-local")
+    restored_child = assert_roundtrip(
+        child,
+        child_bundle,
+        local_features(tmp_path / "local-evaluation", loaded, seed=45),
+        loaded,
+    )
+    assert restored_child._backend["roi"].likelihood.to_dict()["name"] == "SHASHb"
+
 
 import pytest
 

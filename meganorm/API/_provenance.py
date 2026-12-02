@@ -280,6 +280,18 @@ class _Provenance:
         """Detect known local participants independently of display ID format."""
         return bool(self._participant_keys & other._participant_keys)
 
+    def fitting_keys(self, data, participant_id, ids):
+        """Retain only participants actually fitted, using verified physical identity."""
+        identity = [
+            name
+            for name in ("dataset", "source_participant_id", participant_id)
+            if name in data
+        ]
+        self.validate(data, self._feature_names, identity)
+        labels = data[participant_id] if participant_id in data else data.index
+        selected = data.loc[labels.astype(str).isin(ids)]
+        return _participant_keys(selected, self._dataset_roots)
+
     def units_for(self, columns):
         """Resolve declarations across contributing cohorts without guessing units."""
         result = {}
@@ -311,9 +323,21 @@ class _FitProvenance:
     training: _Provenance | None
     evaluation: _Provenance | None
     roles: tuple
+    fitting_keys: frozenset = frozenset()
+    known_ids: frozenset = frozenset()
+    fitting_ids: frozenset = frozenset()
 
     def __repr__(self):
         return "<private fit provenance>"
+
+
+def _known_ids(data, participant_id):
+    """Private identifiers used only for local disclosure checks, never export."""
+    ids = set(data.index.astype(str))
+    for name in (participant_id, "source_participant_id"):
+        if name in data:
+            ids.update(data[name].astype(str))
+    return frozenset(ids)
 
 
 def _scientific_config(config):

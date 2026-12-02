@@ -3,7 +3,7 @@
 import numpy as np
 import pandas as pd
 import pytest
-from pcntoolkit import BLR, HBR, NormData, NormativeModel, SHASHbLikelihood, make_prior
+from pcntoolkit import BLR, HBR, NormData, NormativeModel
 from .test_schema import manifest
 
 
@@ -50,4 +50,5 @@ def metadata(manifest, fitted):
     manifest.pop("files")
     if fitted[1] == "hbr":
         manifest["adapter"]["profile"] = "hbr-native"
+        manifest["capabilities"] = ["predict", "transfer", "extend"]
     return manifest

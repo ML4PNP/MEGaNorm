@@ -15,7 +15,7 @@ def manifest():
     return {
         "format": "meganorm-pipeline",
         "recipe_sha256": HASH,
-        "schema_version": 1,
+        "schema_version": 2,
         "model_id": "publisher/example",
         "version": "1.0.0",
         "adapter": {
@@ -109,7 +109,7 @@ def test_noncanonical_release_versions_rejected(manifest, value):
 
 
 @pytest.mark.parametrize(
-    "field,value", [("schema_version", 2), ("schema_version", True)]
+    "field,value", [("schema_version", 1), ("schema_version", True)]
 )
 def test_unsupported_schema_or_wrong_type(manifest, field, value):
     manifest[field] = value
@@ -249,6 +249,7 @@ def test_invalid_value_never_echoed(manifest):
 
 def test_hbr_requires_posterior_file(manifest):
     manifest["adapter"]["profile"] = "hbr-native"
+    manifest["capabilities"] = ["predict", "transfer", "extend"]
     assert not validate(manifest).valid
     manifest["files"].append(
         {"path": "model/roi/idata.nc", "sha256": HASH, "size_bytes": 128}
@@ -291,7 +292,7 @@ def test_local_result_contracts_and_release_references():
         path=Path("/local/bundle"),
         model_id="publisher/example",
         version="1.0.0",
-        schema_version=1,
+        schema_version=2,
         bundle_sha256=HASH,
     )
     release = PublishedRelease(
@@ -472,6 +473,7 @@ def test_compatibility_checks_producer_and_consumer(
 
     manifest["adapter"]["profile"] = profile
     if profile == "hbr-native":
+        manifest["capabilities"] = ["predict", "transfer", "extend"]
         manifest["files"].append(
             {"path": "model/roi/idata.nc", "sha256": HASH, "size_bytes": 128}
         )
@@ -479,6 +481,41 @@ def test_compatibility_checks_producer_and_consumer(
     report = validate_compatibility(manifest, runtime_pcntoolkit_version=runtime)
     assert report.valid is expected
     assert "PRIVATE_ID" not in repr(report)
+
+
+def test_adaptation_lineage_settings_identity_and_capabilities(manifest):
+    manifest["adapter"]["profile"] = "hbr-native"
+    manifest["files"].append(
+        {"path": "model/roi/idata.nc", "sha256": HASH, "size_bytes": 128}
+    )
+    parent = dict(model_id="publisher/reference", version="1.0.0", bundle_sha256=HASH)
+    for operation in ("transfer", "extend"):
+        document = copy.deepcopy(manifest)
+        document["lineage"] = dict(
+            operation=operation,
+            parent=parent,
+            n_synth_samples=24 if operation == "extend" else None,
+        )
+        document["capabilities"] = (
+            ["predict"]
+            if operation == "transfer"
+            else ["predict", "transfer", "extend"]
+        )
+        assert validate(document).valid
+        for field, value in [
+            ("parent", None),
+            ("n_synth_samples", 0),
+            ("n_synth_samples", True),
+        ]:
+            invalid = copy.deepcopy(document)
+            invalid["lineage"][field] = value
+            assert not validate(invalid).valid
+        invalid = copy.deepcopy(document)
+        invalid["lineage"]["parent"]["model_id"] = document["model_id"]
+        assert not validate(invalid).valid
+        invalid = copy.deepcopy(document)
+        invalid["capabilities"] = ["predict", "transfer"]
+        assert not validate(invalid).valid
 
 
 def test_runtime_provenance_tracks_environment(monkeypatch):

@@ -165,12 +165,17 @@ def validate_recipe(document, manifest):
 
 @dataclass(frozen=True, repr=False)
 class PortableProvenance:
-    """Loaded scientific definitions, with no fabricated participant provenance."""
+    """Model recipe and optional local bindings, without invented feature rows."""
 
     recipe: object
+    _config_json: str | None = None
 
     @property
     def config(self):
+        if self._config_json is not None:
+            from meganorm.utils.IO import Config
+
+            return Config.model_validate_json(self._config_json)
         return restore_config(self.recipe.to_dict())
 
 

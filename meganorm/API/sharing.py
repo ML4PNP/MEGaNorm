@@ -3,7 +3,6 @@
 import copy
 import json
 from collections.abc import Mapping
-from pathlib import Path
 
 from meganorm.sharing.bundle import (
     DEFAULT_LIMITS,
@@ -12,7 +11,14 @@ from meganorm.sharing.bundle import (
     validate_bundle,
 )
 from meganorm.sharing.errors import CompatibilityError, PrivacyError
-from meganorm.sharing.schema import ModelBundle, FetchedModel, _key
+from meganorm.sharing.pcn_adapter import fitted_state_digest
+from meganorm.sharing.schema import (
+    ModelBundle,
+    FetchedModel,
+    ParentReference,
+    SCHEMA_VERSION,
+    _key,
+)
 from meganorm.sharing.versions import RuntimeVersions
 from ._provenance import PipelineRecipe, _canonical, _resource_identity
 from .modeling import NormativeModel
@@ -80,13 +86,13 @@ class Share:
             else (
                 {k: v.model_dump(mode="json") for k, v in retained.resources.items()}
                 if retained
-                else {}
+                else model._resource_descriptions
             )
         )
         if not isinstance(metadata, Mapping):
             raise ValueError("Supply reviewed public model and dataset descriptions.")
         recipe = model.recipe.to_dict()
-        if hasattr(model._provenance, "_config_json"):
+        if getattr(model._provenance, "_config_json", None) is not None:
             local = json.loads(model._provenance._config_json)
             if any(
                 _resource_identity(local[name]) != identity
@@ -107,14 +113,24 @@ class Share:
             v for values in backend.unique_batch_effects.values() for v in values
         ]
         if model._fit_provenance is not None:
-            participant_keys = {_key(index) for index, _ in model._fit_provenance.roles}
+            participant_keys = {
+                _key(index) for index in model._fit_provenance.known_ids
+            }
+            participant_keys.update(
+                _key(index) for index, _ in model._fit_provenance.roles
+            )
             if any(_key(str(label)) in participant_keys for label in labels):
                 raise PrivacyError(
                     "Public model labels must not match known participant identifiers."
                 )
+        lineage = json.loads(model._lineage_json)
+        if lineage["operation"] != "fit" and lineage["parent"] is None:
+            raise ValueError(
+                "A shareable child requires an exact released parent. Export the reference first, then repeat the adaptation; a later export cannot establish the reference used earlier."
+            )
         document = dict(
             format="meganorm-pipeline",
-            schema_version=1,
+            schema_version=SCHEMA_VERSION,
             model_id=model_id,
             version=version,
             adapter=dict(
@@ -152,15 +168,15 @@ class Share:
                 for name, labels in backend.unique_batch_effects.items()
             ],
             metadata=copy.deepcopy(dict(metadata)),
-            lineage=dict(operation="fit", parent=None),
-            capabilities=["predict"],
+            lineage=lineage,
+            capabilities=list(model.capabilities),
         )
         if retained is not None:
             # Preserve validated response definitions and storage ordering.
             document["responses"] = [
                 r.model_dump(mode="json") for r in retained.responses
             ]
-        return _export_model(
+        bundle = _export_model(
             backend,
             metadata=document,
             recipe=recipe,
@@ -168,6 +184,15 @@ class Share:
             metadata_reviewed=True,
             limits=DEFAULT_LIMITS if limits is None else limits,
         )
+        model._release_json = ParentReference(
+            model_id=bundle.model_id,
+            version=bundle.version,
+            bundle_sha256=bundle.bundle_sha256,
+        ).model_dump_json()
+        model._bundle_sha256 = bundle.bundle_sha256
+        model._release_state_digest = fitted_state_digest(backend)
+        model._resource_descriptions = copy.deepcopy(resources)
+        return bundle
 
     @staticmethod
     def validate(value, *, expected_sha256=None, limits=DEFAULT_LIMITS):
@@ -198,40 +223,33 @@ class Share:
         backend, manifest, recipe, digest = _load_bundle(
             value, expected_sha256=expected_sha256, limits=limits
         )
-        model = object.__new__(NormativeModel)
-        model.estimator = copy.deepcopy(backend.template_regression_model)
-        model.covariates = tuple(c.name for c in manifest.covariates)
-        model.batch_effects = tuple(b.name for b in manifest.batch_effects)
-        model.output_dir = None
-        model.name = manifest.model_id
-        model.participant_id = manifest.participant_id
-        model.input_scaler, model.output_scaler = backend.inscaler, backend.outscaler
-        model.evaluate = model.save_models = model.save_plots = False
-        model.missing = "raise"
-        model._fitted = True
-        model._backend = backend
-        model._provenance = PortableProvenance(PipelineRecipe(_canonical(recipe)))
-        backend._meganorm_pipeline_recipe = model.recipe
-        model._training_runtime = RuntimeVersions(
-            manifest.software.meganorm_version,
-            manifest.software.python_version,
-            manifest.adapter.pcntoolkit_version,
+        model = NormativeModel._from_fitted(
+            backend,
+            provenance=PortableProvenance(PipelineRecipe(_canonical(recipe))),
+            runtime=RuntimeVersions(
+                manifest.software.meganorm_version,
+                manifest.software.python_version,
+                manifest.adapter.pcntoolkit_version,
+            ),
+            units={c.name: c.unit for c in manifest.covariates},
+            participant_id=manifest.participant_id,
+            name=manifest.model_id,
         )
-        model._fit_contract = json.dumps(
-            dict(
-                participant_id=model.participant_id,
-                covariates=list(model.covariates),
-                batch_effects=list(model.batch_effects),
-                responses=list(backend.response_vars),
-                input_scaler=backend.inscaler,
-                output_scaler=backend.outscaler,
-            )
-        )
-        model._units = {c.name: c.unit for c in manifest.covariates}
-        model._fit_provenance = None
         model._manifest = manifest
         model._bundle_sha256 = digest
+        model._release_state_digest = fitted_state_digest(backend)
         model._source_reference = source
+        model._release_json = ParentReference(
+            model_id=manifest.model_id,
+            version=manifest.version,
+            bundle_sha256=digest,
+            source=source,
+        ).model_dump_json()
+        model._lineage_json = manifest.lineage.model_dump_json()
+        model._resource_descriptions = {
+            key: value.model_dump(mode="json")
+            for key, value in manifest.resources.items()
+        }
         return model
 
     @staticmethod

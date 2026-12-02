@@ -40,6 +40,7 @@ from .errors import (
     VersionConflictError,
 )
 from .schema import (
+    SCHEMA_VERSION,
     GitCommit,
     ModelBundle,
     ModelId,
@@ -570,7 +571,7 @@ class HuggingFaceTransport:
             path=output / "model.zip",
             model_id=repo_id,
             version=receipt.version,
-            schema_version=1,
+            schema_version=SCHEMA_VERSION,
             bundle_sha256=receipt.bundle_sha256,
         )
 

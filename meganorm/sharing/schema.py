@@ -1,4 +1,4 @@
-"""Version-one metadata contracts for portable MEGaNorm model bundles.
+"""Version-two metadata contracts for portable MEGaNorm model bundles.
 
 defines the structure and rules for a shared model’s metadata. It specifies
 required fields—model identity, software versions, features, preprocessing,
@@ -37,7 +37,7 @@ from .errors import (
     ValidationReport,
 )
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 MAX_ARCHIVE_BYTES = 20 * 1024**3
 MAX_EXTRACTED_BYTES = 80 * 1024**3
 MAX_MEMBERS = 100_000
@@ -72,7 +72,14 @@ def _label(value: str) -> str:
 
 Label = Annotated[str, Field(min_length=1, max_length=128), AfterValidator(_label)]
 Text = Annotated[str, Field(min_length=1, max_length=4096)]
-Capability = Literal["predict", "calibrate", "extend"]
+Capability = Literal["predict", "transfer", "extend"]
+
+
+def model_capabilities(profile, operation, *, has_batches=True):
+    """Audited operations; transferred HBR models are local prediction endpoints."""
+    if profile != "hbr-native" or operation == "transfer":
+        return ("predict",)
+    return ("predict", "transfer", "extend") if has_batches else ("predict", "transfer")
 
 
 class _StrictModel(BaseModel):
@@ -342,10 +349,22 @@ class ParentReference(_StrictModel):
 
 
 class LineageSpec(_StrictModel):
-    """Only original fits are portable in this stage."""
+    """Immediate released parent and the settings needed to interpret an update."""
 
-    operation: Literal["fit"]
-    parent: None
+    operation: Literal["fit", "transfer", "extend"]
+    parent: ParentReference | None
+    n_synth_samples: Annotated[int, Field(gt=0, le=10**9)] | None = None
+
+    @model_validator(mode="after")
+    def _operation(self):
+        if (self.operation == "fit") != (self.parent is None) or (
+            self.operation == "extend"
+        ) != (self.n_synth_samples is not None):
+            raise PydanticCustomError(
+                "invalid_lineage",
+                "Adaptations require an exact parent; only extension requires a synthetic sample count.",
+            )
+        return self
 
 
 class FileEntry(_StrictModel):
@@ -428,10 +447,28 @@ class BundleManifest(_StrictModel):
             raise ValueError(
                 "Participant identity must be distinct from model measurements."
             )
-        if self.capabilities != ["predict"]:
+        if self.lineage.operation != "fit" and self.adapter.profile != "hbr-native":
+            raise PydanticCustomError(
+                "invalid_lineage", "Only HBR adaptation is supported."
+            )
+        parent = self.lineage.parent
+        if parent is not None and (parent.model_id, parent.version) == (
+            self.model_id,
+            self.version,
+        ):
+            raise PydanticCustomError(
+                "invalid_lineage",
+                "A child must identify a different release from its parent.",
+            )
+        expected_capabilities = model_capabilities(
+            self.adapter.profile,
+            self.lineage.operation,
+            has_batches=bool(self.batch_effects),
+        )
+        if sorted(self.capabilities) != sorted(expected_capabilities):
             raise PydanticCustomError(
                 "invalid_capabilities",
-                "Only prediction is implemented for pipeline bundles.",
+                "Capabilities must match the model profile and operation.",
             )
         _unique([d.name for d in self.metadata.datasets])
         expected_files = {
@@ -467,7 +504,7 @@ class ModelBundle(_StrictModel):
     path: Path
     model_id: ModelId
     version: ReleaseVersion
-    schema_version: Annotated[int, Field(ge=1, le=1)]
+    schema_version: Annotated[int, Field(ge=SCHEMA_VERSION, le=SCHEMA_VERSION)]
     bundle_sha256: SHA256
 
 
@@ -656,8 +693,7 @@ def canonical_manifest(document: dict) -> bytes:
     """Validate metadata and return deterministic compact UTF-8 JSON bytes.
 
     Sort object keys, file entries, and capabilities; retain semantic ordering
-    of features, categories, and authors. Include explicit defaults and nulls,
-    except absent adaptation settings, preserving pre-adaptation bundle bytes.
+    of features, categories, and authors. Include explicit defaults and nulls.
     Raise ``ManifestValidationError`` for invalid metadata.
 
     This is the MEGaNorm canonical format, not an RFC 8785 implementation.
