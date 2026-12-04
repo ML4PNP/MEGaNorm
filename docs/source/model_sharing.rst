@@ -391,7 +391,7 @@ Use ``model.config`` directly or copy it with ``model_copy(deep=True)``. A
 settings-only JSON file does not retain these automatic checks; obtain the
 Config from the fitted or loaded model.
 
-The local alpha format supports PCNToolkit 1.4.0 ordinary HBR with Normal or
+The local bundle format supports PCNToolkit 1.4.0 ordinary HBR with Normal or
 SHASHb likelihoods, scalar priors and transferred coefficient priors whose
 vector sizes match the fitted basis, linear effects with fixed slopes and optional
 random intercepts, and linear, polynomial or B-spline bases. Ordinary BLR is
@@ -434,7 +434,7 @@ it does not learn transformations or rewrite extraction files. The two subsets
 have disjoint participants. Joint batch-label strata must be large enough for
 the requested fraction, and test categories must occur in training. Inadequate
 strata or previously edited features raise errors. Resolve repeated recordings
-of the same known participant before using this alpha splitter. Keep test
+of the same known participant before using this splitter. Keep test
 participants out of fitting and model-setting decisions. See :doc:`pipeline_provenance`.
 
 ``transfer`` uses information from the reference posterior as informative priors
@@ -476,7 +476,7 @@ Transfer and extension above are alternative operations on the same reference.
 Do not treat the same local rows as fresh data for a second update. Extended
 references support subsequent extension or transfer. Transferred local models
 support prediction and sharing; further adaptation is deliberately unavailable
-in this alpha interface. Inspect ``model.capabilities`` for supported operations.
+through this interface. Inspect ``model.capabilities`` for supported operations.
 
 Share a child and retain its direct parent
 ------------------------------------------

@@ -213,7 +213,7 @@ reuse on this machine. These paths are excluded from the portable recipe.
 Feature or selected-model-column edits invalidate captured provenance; rerun
 the pipeline, or use ``features.to_dataframe()`` for a local fit without a
 pipeline-sharing contract. Row reordering and the ordinary fit split/missing-row
-options remain supported. See :doc:`pipeline_provenance` for the Stage 1 scope.
+options remain supported. See :doc:`pipeline_provenance` for captured configuration and provenance details.
 
 Further examples
 --------------------

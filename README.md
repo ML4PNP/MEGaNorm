@@ -41,6 +41,7 @@ MEGaNorm supports processing on high-performance computing (HPC) infrastructure 
 * Integration with MNE-Python, PCNToolkit, and SpecParam
 * EEG and MEG support with BIDS integration
 * A local Python API for cohort feature extraction and normative modeling
+* Portable models with their processing configuration, local HBR adaptation, and optional Hugging Face/Zenodo publication
 * Sensor-space EEG ERP measurements, QC reports, saved-response plotting, and optional bootstrap uncertainty
 * High-performance computing workflows for SLURM clusters
 * Reproducible deployment using Docker
@@ -156,6 +157,17 @@ settings, JSON files, and updates to older configuration names. See
 [changes in v0.2.2](docs/source/whats_new.rst) before updating an existing analysis.
 Existing low-level functions, command-line tools, and SLURM workflows remain
 available.
+
+The [model-sharing tutorial](notebooks/model_sharing_tutorial.ipynb) follows a
+complete workflow: extract reference features, fit an HBR model, share its model
+and processing configuration, then transfer or extend it using local recordings.
+Local features are split into training and held-out participants before
+adaptation. Choose a download directory explicitly with
+`Share.fetch(..., cache_dir=...)`. See the [sharing guide](docs/source/model_sharing.rst)
+for metadata review, supported models, and optional publication. Install the
+sharing extra (`pip install "meganorm[sharing]"`) to use Hugging Face transport;
+it targets `huggingface_hub` 2.5.x.
+Local export and load use core dependencies.
 
 Example workflows are also available in the [`notebooks/`](notebooks/) directory.
 

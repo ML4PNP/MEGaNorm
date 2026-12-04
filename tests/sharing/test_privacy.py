@@ -2,7 +2,7 @@
 
 import copy
 import pytest
-from .test_bundle import export
+from support.bundles import export
 
 
 @pytest.mark.parametrize("target", ["regression", "scaler", "batch"])
@@ -23,13 +23,12 @@ def test_injected_state(fitted, metadata, tmp_path, target):
 
 
 @pytest.mark.parametrize("attack", ["attribute", "variable", "coordinate", "group"])
+@pytest.mark.parametrize("fitted", ["hbr"], indirect=True)
 def test_posterior_attacks(fitted, metadata, tmp_path, attack):
     import xarray as xr
     import numpy as np
     from meganorm.sharing.errors import PrivacyError
 
-    if fitted[1] != "hbr":
-        pytest.skip("HBR posterior only")
     model = copy.deepcopy(fitted[0])
     tree = model["roi"].idata
     if attack == "attribute":
@@ -56,11 +55,10 @@ def test_object_state_rejected(fitted, metadata, tmp_path):
         export(model, metadata, tmp_path / "out")
 
 
+@pytest.mark.parametrize("fitted", ["hbr"], indirect=True)
 def test_posterior_array_budget(fitted, metadata, tmp_path):
     from meganorm.sharing import validate_bundle, BundleLimits
 
-    if fitted[1] != "hbr":
-        pytest.skip("HBR posterior only")
     result = export(fitted[0], metadata, tmp_path / "out")
     assert not validate_bundle(
         result.path, limits=BundleLimits(max_array_bytes=1)

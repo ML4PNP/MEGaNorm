@@ -631,7 +631,7 @@ class NormativeModel:
         Pipeline models require compatible FeatureDataset input. All responses
         must be present and finite; no rows are dropped. Use a new directory and
         separate participants for evaluation. Transferred models cannot be
-        transferred or extended again in the alpha interface.
+        transferred or extended again through this interface.
         """
         from ._adaptation import adapt_model
 

@@ -31,8 +31,8 @@ def validate_compatibility(
     """Validate metadata and require an audited producer/runtime version pair.
 
     The caller supplies the actual runtime version (capture_runtime_versions).
-    This does not inspect payload bytes or certify a running backend. Future
-    export/load entry points must call this before invoking an adapter.
+    Export and load validate this contract before invoking an adapter.
+    Payload validation and backend checks are performed separately.
     """
     try:
         manifest = parse_manifest(document)

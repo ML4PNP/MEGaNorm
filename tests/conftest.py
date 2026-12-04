@@ -52,7 +52,7 @@ def individualized_band_ranges():
 def shared_fit(request, tmp_path_factory):
     from pcntoolkit import BLR, HBR
     from meganorm.API import NormativeModel, Share
-    from sharing.test_share import features, PUBLIC
+    from support.features import features, PUBLIC
 
     root = tmp_path_factory.mktemp("pipeline-model")
     multi = request.param == "hbr-multi"
@@ -86,3 +86,15 @@ def shared_fit(request, tmp_path_factory):
         bundle,
         features(root / "evaluation", seed=43, responses=responses, multi=multi),
     )
+
+
+@pytest.fixture
+def cohorts(tmp_path, monkeypatch):
+    from meganorm.API import pipeline
+    from support.pipeline import dataset, worker
+
+    monkeypatch.setattr(pipeline, "process_participant", worker)
+    return [
+        dataset(tmp_path, "one", site="site_a"),
+        dataset(tmp_path, "two", site="site_b"),
+    ]

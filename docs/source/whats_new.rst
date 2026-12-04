@@ -1,6 +1,26 @@
 What's new
 ==========
 
+Unreleased: model and pipeline sharing
+--------------------------------------
+
+``Share`` exports a fitted MEGaNorm model together with its processing
+configuration, feature definitions, software provenance, reviewed dataset
+descriptions, and parent-model lineage. The bundle excludes local paths and
+participant records. Restore the configuration with ``loaded_model.config`` and
+use it in ``Pipeline`` to extract features from compatible local recordings.
+
+Split local features into training and held-out participants before HBR transfer
+or extension. The split preserves provenance; prediction requires batch labels
+represented during fitting or adaptation. Shared children retain their reference
+model's identity. See :doc:`model_sharing` and :doc:`pipeline_provenance`.
+
+Local export and load use core dependencies. Optional publication supports
+immutable Hugging Face versions and Zenodo archives; install ``meganorm[sharing]``
+for Hugging Face transport using ``huggingface_hub`` 2.5.x. Choose the download
+location with ``Share.fetch(..., cache_dir=...)`` and reuse verified downloads
+offline. The source distribution includes the complete model-sharing tutorial.
+
 Unreleased: EEG ERP analysis
 ----------------------------
 

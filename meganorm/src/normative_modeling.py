@@ -542,8 +542,8 @@ def model_diagnostics(
         the directory does not exist, it is created. If falsy, results
         are not saved to disk.
     if_loo_cv : bool, optional
-        Reserved for future leave-one-out cross-validation diagnostics;
-        currently unused. Default is False.
+        Unused; leave-one-out cross-validation diagnostics are not computed.
+        Default is False.
 
     Returns
     -------

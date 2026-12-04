@@ -1,82 +1,14 @@
 """Exact inventory, archive budgets, and safe error behavior."""
 
-import hashlib
 import json
 import stat
 import zipfile
 import pytest
-
-
-def recipe_for(metadata):
-    from meganorm.API import Config, Dataset
-    from meganorm.API._provenance import capture_provenance
-    import pandas as pd
-
-    return capture_provenance(
-        Config(),
-        [
-            Dataset(
-                name="fixture",
-                root="/synthetic",
-                task="rest",
-                extension=".fif",
-                device="MEGIN",
-            )
-        ],
-        pd.DataFrame(),
-        tuple(r["name"] for r in metadata["responses"]),
-    ).recipe
-
-
-def export_model(model, *, metadata, output_dir, metadata_reviewed=False, **kwargs):
-    # Adapter/transport tests use native fixtures. The public API is tested through
-    # actual MEGaNorm fits in test_share; this private helper is not shipped.
-    from meganorm.sharing.bundle import _export_model
-    import copy
-
-    metadata = copy.deepcopy(metadata)
-    recipe = recipe_for(metadata)
-    metadata["recipe_sha256"] = recipe.sha256
-    return _export_model(
-        model,
-        metadata=metadata,
-        recipe=recipe.to_dict(),
-        output_dir=output_dir,
-        metadata_reviewed=metadata_reviewed,
-        **kwargs,
-    )
-
-
-def load_backend(path, **kwargs):
-    from meganorm.sharing.bundle import _load_bundle
-
-    return _load_bundle(path, **kwargs)[0]
-
-
-def export(model, metadata, path):
-    return export_model(
-        model, metadata=metadata, output_dir=path, metadata_reviewed=True
-    )
-
-
-def test_export_is_deterministic(fitted, metadata, tmp_path):
-    from meganorm.sharing import validate_bundle
-
-    first = export(fitted[0], metadata, tmp_path / "one")
-    second = export(fitted[0], metadata, tmp_path / "two")
-    assert first.path.read_bytes() == second.path.read_bytes()
-    assert first.bundle_sha256 == hashlib.sha256(first.path.read_bytes()).hexdigest()
-    assert validate_bundle(first.path).valid
-    with zipfile.ZipFile(first.path) as z:
-        assert set(z.namelist()) == {
-            "manifest.json",
-            *[f["path"] for f in json.loads(z.read("manifest.json"))["files"]],
-        }
-        assert all(b"PRIVATE_" not in z.read(n) for n in z.namelist())
+from support.bundles import export, export_model, load_backend, rewrite_bundle
 
 
 def test_review_and_overwrite(fitted, metadata, tmp_path):
-    from tests.sharing.test_bundle import export_model
+    from support.bundles import export_model
     from meganorm.sharing.errors import PrivacyError, VersionConflictError
 
     with pytest.raises(PrivacyError):
@@ -116,7 +48,7 @@ def test_link_rejected(tmp_path):
 
 def test_limits_and_tampering(fitted, metadata, tmp_path):
     from meganorm.sharing import validate_bundle, BundleLimits
-    from tests.sharing.test_bundle import load_backend
+    from support.bundles import load_backend
     from meganorm.sharing.errors import IntegrityError
 
     result = export(fitted[0], metadata, tmp_path / "out")
@@ -135,28 +67,6 @@ def test_limits_and_tampering(fitted, metadata, tmp_path):
     assert not validate_bundle(bad).valid
     with pytest.raises(IntegrityError):
         load_backend(bad)
-
-
-def rewrite_bundle(source, dest, mutate):
-    """Rehash a tampered payload so tests exercise validation beyond hashes."""
-    from meganorm.sharing import canonical_manifest
-
-    with zipfile.ZipFile(source) as z:
-        contents = {n: z.read(n) for n in z.namelist()}
-    mutate(contents)
-    manifest = json.loads(contents["manifest.json"])
-    for entry in manifest["files"]:
-        content = contents[entry["path"]]
-        entry.update(
-            size_bytes=len(content), sha256=hashlib.sha256(content).hexdigest()
-        )
-    contents["manifest.json"] = canonical_manifest(manifest)
-    with zipfile.ZipFile(dest, "w") as z:
-        for name in sorted(contents):
-            info = zipfile.ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
-            info.create_system = 3
-            info.external_attr = (stat.S_IFREG | 0o644) << 16
-            z.writestr(info, contents[name])
 
 
 def test_rehashed_unknown_json_rejected(fitted, metadata, tmp_path):
@@ -190,11 +100,10 @@ def test_archive_preamble_rejected(fitted, metadata, tmp_path):
     assert not validate_bundle(bad).valid
 
 
+@pytest.mark.parametrize("fitted", ["hbr"], indirect=True)
 def test_netcdf_trailing_content_rejected(fitted, metadata, tmp_path):
     from meganorm.sharing import validate_bundle
 
-    if fitted[1] != "hbr":
-        pytest.skip("HBR posterior only")
     bundle = export(fitted[0], metadata, tmp_path / "out")
     bad = tmp_path / "bad.zip"
 
@@ -205,11 +114,10 @@ def test_netcdf_trailing_content_rejected(fitted, metadata, tmp_path):
     assert not validate_bundle(bad).valid
 
 
+@pytest.mark.parametrize("fitted", ["hbr"], indirect=True)
 def test_hdf5_not_accepted_as_portable_posterior(fitted, metadata, tmp_path):
     from meganorm.sharing import validate_bundle
 
-    if fitted[1] != "hbr":
-        pytest.skip("HBR posterior only")
     bundle = export(fitted[0], metadata, tmp_path / "out")
     bad = tmp_path / "bad.zip"
 
@@ -258,11 +166,10 @@ def test_nonregular_input_does_not_block(tmp_path):
         signal.signal(signal.SIGALRM, previous)
 
 
+@pytest.mark.parametrize("fitted", ["hbr"], indirect=True)
 def test_truncated_netcdf_reports_failure(fitted, metadata, tmp_path):
     from meganorm.sharing import validate_bundle
 
-    if fitted[1] != "hbr":
-        pytest.skip("HBR posterior only")
     bundle = export(fitted[0], metadata, tmp_path / "out")
     bad = tmp_path / "bad.zip"
 

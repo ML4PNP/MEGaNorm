@@ -1,4 +1,4 @@
-"""HBR bookkeeping may be absent, unset, or populated across PCNToolkit builds."""
+"""Validate optional HBR parameter-dimension state before serialization."""
 
 import copy
 import json
@@ -7,8 +7,8 @@ import zipfile
 import numpy as np
 import pytest
 
-from .conftest import data
-from .test_bundle import export
+from support.bundles import data
+from support.bundles import export
 
 DIMENSIONS = {
     "slope_mu": 7,
@@ -21,7 +21,7 @@ DIMENSIONS = {
 
 
 def with_dimensions(fitted, monkeypatch, constructor_has_cache):
-    """Reproduce the reported fresh-None/fitted-dict native serialization."""
+    """Exercise unset constructor state and populated fitted state independently."""
     from pcntoolkit import HBR
 
     if constructor_has_cache:
@@ -44,7 +44,7 @@ def test_parameter_dimensions_roundtrip(
     fitted, metadata, tmp_path, monkeypatch, constructor_has_cache
 ):
     from meganorm.sharing import validate_bundle
-    from tests.sharing.test_bundle import load_backend
+    from support.bundles import load_backend
 
     model = with_dimensions(fitted, monkeypatch, constructor_has_cache)
     original = copy.deepcopy(model.to_dict())

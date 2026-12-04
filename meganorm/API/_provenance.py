@@ -19,7 +19,7 @@ import pandas as pd
 from meganorm._version import __version__
 from meganorm.utils.IO import Config, infer_device
 
-# Explicit coverage prevents future path/scientific fields being copied or lost.
+# Explicit coverage separates local paths from portable scientific settings.
 _LOCAL_OUTPUT = frozenset("""
 extra_metadata_columns save_segmented_data save_preprocessed_data
 take_screenshot_of_coregisteration bem_plot_orientations
@@ -182,7 +182,7 @@ def _resource_identity(path):
         return {"kind": kind, "sha256": digest.hexdigest(), "status": "captured"}
     except (OSError, ValueError):
         # Do not break an established local workflow for an unverifiable asset.
-        # A future portable exporter must reject an unresolved required resource.
+        # Portable export requires every required resource to be resolved.
         return {"kind": "unresolved", "sha256": None, "status": "unverified"}
 
 

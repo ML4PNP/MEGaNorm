@@ -1,7 +1,6 @@
 import copy
 import pandas as pd
 import pytest
-from .test_pipeline_provenance import cohorts
 
 
 @pytest.mark.unit
@@ -86,7 +85,7 @@ def test_feature_split_retains_verified_values_and_restricts_membership(
 def test_feature_split_cannot_revalidate_edits_or_hide_unsupported_groups(
     tmp_path, change
 ):
-    from sharing.test_share import features
+    from support.features import features
 
     source = features(tmp_path)
     if change == "value":

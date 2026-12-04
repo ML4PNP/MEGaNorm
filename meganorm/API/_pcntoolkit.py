@@ -52,11 +52,10 @@ def prepare_data(
     train_fraction,
     random_state,
 ):
-    """Prepare without imputation/outlier removal on release and fork schemas.
+    """Prepare data without imputation or outlier removal.
 
-    Some PCNtoolkit development versions accept the extended outlier settings
-    used by prepare_nm_data. Released 1.3.0 does not. Both paths use NormData's
-    own preparation and split, without altering the legacy advanced helper.
+    Delegate to prepare_nm_data when NormData accepts its outlier arguments;
+    otherwise call NormData directly. Both paths use its native split.
     """
     import inspect
     from pcntoolkit import NormData

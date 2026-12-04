@@ -6,78 +6,17 @@ import os
 from pathlib import Path
 import subprocess
 import sys
-import zipfile
 
 import numpy as np
 import pandas as pd
 import pytest
 from pcntoolkit import NormativeModel as Native
 
-from meganorm.API import Dataset, Share
-from meganorm.API._provenance import capture_provenance
+from meganorm.API import Share
 from meganorm.sharing.errors import SharingError
 from meganorm.sharing.pcn_adapter import primitive
-from sharing.test_share import features, PUBLIC
-
-
-def local_features(root, model, *, seed=44, sites=("C",)):
-    """One or several local cohorts, using the existing synthetic feature fixture."""
-    result = features(root, seed=seed, responses=tuple(model._backend.response_vars))
-    n = len(result.data)
-    result.data["site"] = [sites[i % len(sites)] for i in range(n)]
-    result.data["dataset"] = [f"local_{i % len(sites)}" for i in range(n)]
-    cohorts = [
-        Dataset(
-            name=f"local_{i}",
-            root=root / f"cohort_{i}",
-            task="rest",
-            extension=".fif",
-            device="MEGIN",
-            units=model.units,
-        )
-        for i in range(len(sites))
-    ]
-    result._provenance = capture_provenance(
-        model.config, cohorts, result.data, result.feature_names
-    )
-    return result
-
-
-def export_child(model, root, name):
-    return Share.export(
-        model,
-        output_dir=root,
-        model_id=f"test/{name}",
-        version="0.1.0",
-        metadata=PUBLIC,
-        metadata_reviewed=True,
-    )
-
-
-def assert_roundtrip(child, bundle, evaluation, parent):
-    restored = Share.load(bundle)
-    assert restored.recipe == child.recipe == parent.recipe
-    assert restored.units == parent.units
-    assert restored._fit_provenance is None
-    diagnostics = child.diagnostics()
-    restored_diagnostics = restored.diagnostics()
-    assert restored_diagnostics.divergences.isna().all()
-    pd.testing.assert_frame_equal(
-        diagnostics.drop(columns="divergences"),
-        restored_diagnostics.drop(columns="divergences"),
-    )
-    before, after = child.predict(evaluation), restored.predict(evaluation)
-    for field in ("predictions", "z_scores"):
-        np.testing.assert_allclose(
-            getattr(before, field), getattr(after, field), rtol=1e-6, atol=1e-8
-        )
-    with zipfile.ZipFile(bundle.path) as archive:
-        for name in archive.namelist():
-            contents = archive.read(name)
-            assert b"PRIVATE_" not in contents
-            assert str(child.output_dir).encode() not in contents
-            assert b"fitting_keys" not in contents
-    return restored
+from support.features import features, PUBLIC
+from support.adaptation import local_features, export_child, assert_roundtrip
 
 
 @pytest.mark.parametrize("shared_fit", ["hbr-multi"], indirect=True)
@@ -141,7 +80,7 @@ def test_transfer_preserves_transforms_and_parent_and_roundtrips_all_responses(
     )
     assert again.bundle_sha256 == bundle.bundle_sha256
     # Bounds are tied to the fitted basis, even after payload hashes are updated.
-    from sharing.test_bundle import rewrite_bundle
+    from support.bundles import rewrite_bundle
 
     for case in ("short_vector", "negative_scale", "scalar_as_vector"):
 
@@ -311,7 +250,7 @@ def test_adaptation_rejects_bad_inputs_before_native_work_and_cleans_failed_outp
 
 
 @pytest.mark.parametrize("shared_fit", ["blr"], indirect=True)
-def test_blr_adaptation_is_explicitly_deferred(shared_fit, tmp_path):
+def test_blr_adaptation_is_unsupported(shared_fit, tmp_path):
     model, bundle, evaluation = shared_fit
     for parent in (model, Share.load(bundle)):
         for method in (parent.transfer, parent.extend):

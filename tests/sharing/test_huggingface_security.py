@@ -16,7 +16,7 @@ from huggingface_hub import CommitOperationAdd
 
 from meganorm.sharing.errors import AuthorizationError, IntegrityError
 from meganorm.sharing.huggingface import HuggingFaceTransport, PayloadReceipt
-from .test_huggingface import REPO, TOKEN, PREFIX, HubService
+from support.hub import REPO, TOKEN, PREFIX, HubService
 
 HEAD = "a" * 40
 SIGNED = "PRIVATE_SIGNED_QUERY"

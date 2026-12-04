@@ -10,60 +10,6 @@ HASH = "a" * 64
 COMMIT = "b" * 40
 
 
-@pytest.fixture
-def manifest():
-    return {
-        "format": "meganorm-pipeline",
-        "recipe_sha256": HASH,
-        "schema_version": 2,
-        "model_id": "publisher/example",
-        "version": "1.0.0",
-        "adapter": {
-            "name": "pcntoolkit",
-            "format_version": 1,
-            "pcntoolkit_version": "1.4.0",
-            "profile": "blr-native",
-        },
-        "software": {"meganorm_version": "0.2.2", "python_version": "3.12.14"},
-        "responses": [{"name": "roi", "unit": None, "storage_key": "roi"}],
-        "covariates": [{"name": "age", "kind": "continuous", "unit": "years"}],
-        "batch_effects": [
-            {
-                "name": "site",
-                "categories": [{"label": "A", "code": 0}, {"label": "B", "code": 1}],
-            }
-        ],
-        "metadata": {
-            "title": "Synthetic reference model",
-            "description": "Test fixture.",
-            "authors": ["Example Researcher"],
-            "license": "CC-BY-4.0",
-            "datasets": [
-                {
-                    "name": "Synthetic",
-                    "description": "Synthetic fixture",
-                    "input_profiles": ["input_001"],
-                }
-            ],
-            "sites": ["A", "B"],
-            "citations": [],
-        },
-        "lineage": {"operation": "fit", "parent": None},
-        "capabilities": ["predict"],
-        "files": [
-            {"path": p, "sha256": HASH, "size_bytes": 128}
-            for p in [
-                "README.md",
-                "LICENSE",
-                "recipe.json",
-                "datasets.json",
-                "model/normative_model.json",
-                "model/roi/regression_model.json",
-            ]
-        ],
-    }
-
-
 def validate(document):
     from meganorm.sharing.schema import validate_manifest
 
@@ -556,3 +502,12 @@ def test_compatibility_does_not_skip_schema_validation(manifest):
     report = validate_compatibility(manifest, runtime_pcntoolkit_version="1.4.0")
     assert not report.valid
     assert "PRIVATE" not in repr(report)
+
+
+def test_model_only_manifest_is_not_a_pipeline_bundle(manifest):
+    from meganorm.sharing.schema import validate_manifest
+
+    assert validate_manifest(manifest).valid
+    manifest.pop("format")
+    manifest["preprocessing"] = {}
+    assert not validate_manifest(manifest).valid

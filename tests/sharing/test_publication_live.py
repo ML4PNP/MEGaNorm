@@ -15,10 +15,10 @@ import numpy as np
 import pytest
 from pcntoolkit import HBR
 
-from API.test_pipeline_provenance import cohorts, dataset, FEATURE
+from support.pipeline import dataset, FEATURE
 from meganorm.API import Config, NormativeModel, Pipeline, Share
 from meganorm.sharing.schema import ModelBundle
-from .test_share import PUBLIC
+from support.features import PUBLIC
 
 
 def save_json(path, value):

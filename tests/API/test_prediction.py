@@ -1,10 +1,9 @@
 """Prediction validation belongs to the ordinary NormativeModel API."""
 
 import copy
-import numpy as np
 import pandas as pd
 import pytest
-from sharing.test_share import features
+from support.features import features
 from meganorm.API import Share
 
 

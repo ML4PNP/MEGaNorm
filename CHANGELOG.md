@@ -5,6 +5,19 @@ available on the [GitHub Releases](https://github.com/ML4PNP/MEGaNorm/releases) 
 
 ## Unreleased
 
+### Model and pipeline sharing
+
+- Share fitted MEGaNorm models with their processing configuration, ordered
+  feature definitions, software provenance, reviewed dataset descriptions, and
+  parent-model lineage. Bundles exclude local paths and participant records.
+- Reuse a loaded model's Config for local EEG/MEG feature extraction. Split local
+  features while retaining provenance, transfer or extend HBR models using only
+  training participants, and predict held-out participants with supported batches.
+- Export, validate and load bundles locally; optionally publish immutable
+  versions to Hugging Face and Zenodo. Fetch into an explicit directory and
+  reuse verified downloads offline. Hugging Face transport uses version 2.5.x.
+- Include the complete model-sharing tutorial in the source distribution.
+
 ### EEG ERP analysis
 
 - Support explicit EEG reference-electrode selection, including the offline

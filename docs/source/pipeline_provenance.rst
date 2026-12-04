@@ -93,13 +93,13 @@ Stratification uses joint categorical groups, reports insufficient group sizes,
 and ensures every test batch label is represented in training. It is optional
 for general splitting; model prediction still validates supported categories.
 No imputation, scaling or other learned transformation runs during the split.
-The alpha method requires one row per known participant and rejects repeated
+The method requires one row per known participant and rejects repeated
 physical membership rather than splitting that person across subsets. It cannot
 recognize a person recorded under unrelated roots or identifiers.
 
 Only training rows should enter transfer or extension. Ordinary per-recording
-processing may run before this split; any future learned cross-participant
-preprocessing would require a separate training-only fit and test apply step.
+processing may run before this split. Learned cross-participant preprocessing
+requires a separate training-only fit and test application.
 Manually slicing ``features.data`` does not update provenance and cannot replace
 this method. A provenance-free table cannot be upgraded by splitting it.
 

@@ -10,6 +10,9 @@ include docs/requirements.txt
 graft docs/source
 recursive-include tests *.py
 global-exclude *.py[cod]
+global-exclude .DS_Store ._*
 
-# ERP tutorial and standalone API guide.
+# User tutorials.
+include notebooks/getting_started.ipynb
 include notebooks/erp_idp_extraction_tutorial.ipynb
+include notebooks/model_sharing_tutorial.ipynb

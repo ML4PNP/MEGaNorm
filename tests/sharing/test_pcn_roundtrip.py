@@ -110,7 +110,7 @@ assert model._fit_provenance is None
 def test_shashb_preserves_native_likelihood_and_parameter_state(tmp_path):
     from pcntoolkit import HBR, SHASHbLikelihood, make_prior
     from meganorm.API import NormativeModel
-    from .test_share import features, PUBLIC
+    from support.features import features, PUBLIC
 
     likelihood = SHASHbLikelihood(
         mu=make_prior(
@@ -171,7 +171,7 @@ def test_shashb_preserves_native_likelihood_and_parameter_state(tmp_path):
     assert again.bundle_sha256 == bundle.bundle_sha256
 
     # Reuse this fitted SHASHb fixture to cover transfer without another base fit.
-    from API.test_adaptation import local_features, export_child, assert_roundtrip
+    from support.adaptation import local_features, export_child, assert_roundtrip
 
     local = local_features(tmp_path / "local", loaded)
     child = loaded.transfer(local, output_dir=tmp_path / "local-model")
@@ -193,7 +193,7 @@ def test_blr_scaler_and_basis_definitions_roundtrip(tmp_path, setting):
     from pcntoolkit import BLR
     from pcntoolkit.math_functions.basis_function import PolynomialBasisFunction
     from meganorm.API import NormativeModel
-    from .test_share import features, PUBLIC
+    from support.features import features, PUBLIC
 
     estimator = (
         BLR(basis_function_mean=PolynomialBasisFunction(degree=2))

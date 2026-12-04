@@ -1,69 +1,17 @@
 """Complete MEGaNorm models: Dataset metadata, portable recipes and same-type load."""
 
 import copy
+import hashlib
 import json
 import zipfile
 import numpy as np
 import pandas as pd
 import pytest
 from pcntoolkit import BLR, HBR
-from meganorm.API import Config, Dataset, FeatureDataset, NormativeModel, Share
+from meganorm.API import Config, Dataset, NormativeModel, Share
 from meganorm.API._provenance import capture_provenance
 
-PUBLIC = dict(
-    title="Synthetic reference",
-    description="Software verification fixture.",
-    authors=["Test group"],
-    license="CC-BY-4.0",
-    datasets=[
-        dict(
-            name="Reference A",
-            description="Synthetic cohort A",
-            input_profiles=["input_001"],
-        ),
-        dict(
-            name="Reference B",
-            description="Synthetic cohort B",
-            input_profiles=["input_001"],
-        ),
-    ],
-)
-
-
-def features(
-    root, *, seed=42, responses=("roi",), units=None, config=None, multi=False
-):
-    rng = np.random.default_rng(seed)
-    n = 32
-    frame = pd.DataFrame(
-        dict(
-            age=np.tile(np.linspace(20, 70, 16), 2),
-            site=np.repeat(["A", "B"], 16),
-            sex=["F", "M"] * 16,
-            dataset=np.repeat(["reference_a", "reference_b"], 16),
-            weight=rng.uniform(50, 90, n),
-        ),
-        index=pd.Index(
-            [f"PRIVATE_{seed}_{i:03}" for i in range(n)], name="participant_id"
-        ),
-    )
-    for i, name in enumerate(responses):
-        frame[name] = (i + 1) * (1 + 0.03 * frame.age + rng.normal(0, 0.3, n))
-    datasets = [
-        Dataset(
-            name=name,
-            root=root / name,
-            task="rest",
-            extension=".fif",
-            device="MEGIN",
-            units={"age": "years", "weight": "kg"} if units is None else units,
-        )
-        for name in ("reference_a", "reference_b")
-    ]
-    record = capture_provenance(config or Config(), datasets, frame, responses)
-    return FeatureDataset(
-        frame, tuple(responses), pd.DataFrame(), pd.DataFrame(), {}, root, {}, record
-    )
+from support.features import PUBLIC, features
 
 
 def test_bundle_owns_complete_recipe_and_safe_public_metadata(shared_fit):
@@ -107,7 +55,21 @@ def test_repeated_and_loaded_export_are_identical(shared_fit, tmp_path):
     second = Share.export(
         Share.load(bundle), output_dir=tmp_path / "loaded", metadata_reviewed=True
     )
+    assert (
+        first.path.read_bytes() == second.path.read_bytes() == bundle.path.read_bytes()
+    )
     assert first.bundle_sha256 == second.bundle_sha256 == bundle.bundle_sha256
+    assert first.bundle_sha256 == hashlib.sha256(first.path.read_bytes()).hexdigest()
+    assert Share.validate(first).valid
+    with zipfile.ZipFile(first.path) as archive:
+        assert set(archive.namelist()) == {
+            "manifest.json",
+            *[
+                entry["path"]
+                for entry in json.loads(archive.read("manifest.json"))["files"]
+            ],
+        }
+        assert all(b"PRIVATE_" not in archive.read(name) for name in archive.namelist())
 
 
 def test_diagnostics_use_available_posterior_without_changing_shared_state(shared_fit):
@@ -168,15 +130,6 @@ def test_export_checks_provenance_review_and_fitted_contract(shared_fit, tmp_pat
     with pytest.raises(ValueError, match="changed"):
         Share.export(broken, output_dir=tmp_path / "out", metadata_reviewed=True)
     assert not (tmp_path / "out").exists()
-
-
-def test_replaced_public_apis_are_removed():
-    import meganorm.API as api
-    import meganorm.sharing as sharing
-
-    assert not hasattr(api, "SharedNormativeModel")
-    assert not hasattr(sharing, "hbr_template")
-    assert not hasattr(sharing, "export_model")
 
 
 def test_units_are_optional_dataset_metadata_and_conflicts_are_fatal(tmp_path):
@@ -274,7 +227,7 @@ def test_rehashed_recipe_and_dataset_payloads_are_checked_before_native_load(
     shared_fit, tmp_path, monkeypatch
 ):
     import hashlib
-    from .test_bundle import rewrite_bundle
+    from support.bundles import rewrite_bundle
     from meganorm.sharing.errors import SharingError
     from pcntoolkit import NormativeModel as Native
 
@@ -312,15 +265,6 @@ def test_rehashed_recipe_and_dataset_payloads_are_checked_before_native_load(
         assert not Share.validate(target).valid
         with pytest.raises(SharingError):
             Share.load(target)
-
-
-def test_legacy_model_only_manifest_is_not_a_pipeline_bundle(manifest):
-    from meganorm.sharing.schema import validate_manifest
-
-    assert validate_manifest(manifest).valid
-    manifest.pop("format")
-    manifest["preprocessing"] = {}
-    assert not validate_manifest(manifest).valid
 
 
 def test_recipe_covers_eeg_erp_and_source_settings_without_manual_units(tmp_path):

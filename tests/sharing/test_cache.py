@@ -1,13 +1,14 @@
 """Exact-version cache, offline reuse and constrained archival fallback."""
 
 import json
-from pathlib import Path
 
 import pytest
 
 from meganorm.API import Share
 from meganorm.sharing.errors import AuthorizationError, IntegrityError, TransportError
-from .test_publication import providers, push, native, bundles
+
+pytest.importorskip("huggingface_hub")
+from support.publication import push
 
 
 def fetch(reference, tmp_path, **kwargs):
