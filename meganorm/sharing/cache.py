@@ -174,7 +174,7 @@ def _resolve(request, pinned, limits):
             release=release,
         )
     except TransportError:
-        if release is None:
+        if release is None or release.zenodo is None:
             raise
         return _archive_entry(release.zenodo, request, limits, release)
 
@@ -288,7 +288,7 @@ def fetch(
                     try:
                         downloaded = hub.download_bundle(payload, output_dir=output)
                     except TransportError:
-                        if entry.release is None:
+                        if entry.release is None or entry.release.zenodo is None:
                             raise
                         entry = _archive_entry(
                             entry.release.zenodo, request, limits, entry.release

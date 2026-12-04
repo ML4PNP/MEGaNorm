@@ -31,9 +31,7 @@ def _guard_request(request):
 
 
 def _client_factory():
-    # The SDK exports its HTTP stack: httpx on 1.x, httpx2 on 2.x.
-    # Matching it keeps response handling and transport-error retries intact.
-    from huggingface_hub.utils import httpx
+    import httpx2 as httpx
 
     return httpx.Client(
         event_hooks={"request": [_guard_request]},

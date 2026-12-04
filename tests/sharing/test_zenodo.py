@@ -46,7 +46,9 @@ class ZenodoService:
         self.mutate = None
         self.pending = False
 
-    def new(self, metadata, concept="100", files=None):
+    def new(self, metadata, concept=None, files=None):
+        if concept is None:
+            concept = str(100 + 1000 * len(self.deposits))
         number = str(101 + len(self.deposits))
         base = ORIGIN + "/api/deposit/depositions/" + number
         metadata = copy.deepcopy(metadata)

@@ -520,10 +520,11 @@ class PublicationPreview(_StrictModel):
     files: list[FileEntry]
     bundle_sha256: SHA256
     metadata_ready: bool
+    zenodo: Literal["production", "sandbox"] | None = None
 
 
 class PublishedRelease(_StrictModel):
-    """Describe a completed release with both provider references and digest.
+    """Describe a completed Hub release with optional archival reference.
 
     The coordinator must verify completion before returning this descriptor.
     Constructing it alone does not establish remote publication or ownership.
@@ -533,7 +534,7 @@ class PublishedRelease(_StrictModel):
     version: ReleaseVersion
     huggingface: HuggingFaceReference
     descriptor_commit: GitCommit
-    zenodo: ZenodoReference
+    zenodo: ZenodoReference | None = None
     bundle_sha256: SHA256
     status: Literal["complete"]
 

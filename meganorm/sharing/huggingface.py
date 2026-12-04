@@ -1,8 +1,8 @@
 """Internal Hugging Face transport for validated model bundles.
 
 Only existing public, ungated model repositories are supported. Payload commits
-and archival-linkage descriptors are separate. This module never certifies
-Zenodo publication or returns a completed two-provider release.
+and release descriptors are separate. The publication coordinator verifies any
+optional Zenodo archive before supplying its reference.
 """
 
 from __future__ import annotations
@@ -65,7 +65,7 @@ class PublicationIntent(_StrictModel):
     repo_id: ModelId
     version: ReleaseVersion
     bundle_sha256: SHA256
-    environment: Literal["sandbox", "production"]
+    environment: Literal["sandbox", "production"] | None
     phase: Literal[
         "reserved",
         "creating",
@@ -88,6 +88,17 @@ class PublicationIntent(_StrictModel):
     def archive_environments(self):
         if any(name != ref.environment for name, ref in self.archives.items()):
             raise ValueError("Archive history belongs to another environment.")
+        if any(
+            ref is not None and ref.environment != self.environment
+            for ref in (self.zenodo, self.previous)
+        ):
+            raise ValueError("Archive reference differs from the selected destination.")
+        if self.environment is None and self.phase not in (
+            "reserved",
+            "payload",
+            "complete",
+        ):
+            raise ValueError("Hub-only publication cannot enter an archival phase.")
         return self
 
 
@@ -138,10 +149,10 @@ class PayloadReceipt(PayloadRecord):
 
 
 class HubDescriptor(_StrictModel):
-    """Coordinator-supplied archival linkage, without a self-referential commit.
+    """Coordinator-supplied release identity, without a self-referential commit.
 
     Structural validity does not establish that the archive exists or is public.
-    The future publication coordinator must verify those provider-side facts.
+    The publication coordinator verifies any optional archive independently.
     """
 
     schema_version: Annotated[int, Field(ge=1, le=1)] = 1
@@ -149,7 +160,7 @@ class HubDescriptor(_StrictModel):
     version: ReleaseVersion
     payload_commit: GitCommit
     bundle_sha256: SHA256
-    zenodo: ZenodoReference
+    zenodo: ZenodoReference | None = None
 
 
 @dataclass(frozen=True)
@@ -614,9 +625,9 @@ class HuggingFaceTransport:
         return self._descriptor_at(repo_id, version, commit)
 
     def write_descriptor(self, descriptor, *, metadata_reviewed=False):
-        """Store immutable coordinator-supplied linkage after checking its payload.
+        """Store an immutable release descriptor after checking its payload.
 
-        The caller must establish Zenodo publication independently. This transport
+        The caller must establish optional Zenodo publication independently. This transport
         validates only the linkage structure and the referenced Hugging Face bytes.
         """
         from huggingface_hub import CommitOperationAdd

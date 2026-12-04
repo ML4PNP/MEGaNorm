@@ -113,7 +113,7 @@ def test_receipt_fallback_rejects_other_version(
     from meganorm.sharing.huggingface import HuggingFaceTransport
 
     first = push(bundles(), tmp_path)
-    second = push(bundles(version="2.0.0"), tmp_path, previous=first.zenodo)
+    second = push(bundles(version="2.0.0"), tmp_path, previous=first)
     forged = first.model_copy(update={"zenodo": second.zenodo})
 
     def unavailable(*a, **k):
@@ -230,3 +230,25 @@ def test_resolved_descriptor_allows_archive_fallback_without_caller_receipt(
     result = fetch(release.model_id, tmp_path, version=release.version)
     assert result.source == release.zenodo
     assert result.bundle_sha256 == release.bundle_sha256
+
+
+@pytest.mark.parametrize("point", ["read_descriptor", "download_bundle"])
+def test_hub_only_availability_failure_has_no_archival_fallback(
+    providers, bundles, tmp_path, monkeypatch, point
+):
+    from meganorm.sharing.huggingface import HuggingFaceTransport
+    from meganorm.sharing.zenodo import ZenodoTransport
+
+    release = push(bundles(), tmp_path, zenodo=None)
+
+    def unavailable(*args, **kwargs):
+        raise TransportError("Provider unavailable")
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Hub-only release attempted archival fallback")
+
+    monkeypatch.setattr(HuggingFaceTransport, point, unavailable)
+    monkeypatch.setattr(ZenodoTransport, "__init__", forbidden)
+    with pytest.raises(TransportError, match="Provider unavailable"):
+        Share.fetch(release, cache_dir=tmp_path / "cache")
+    assert not list((tmp_path / "cache").rglob("model.zip"))

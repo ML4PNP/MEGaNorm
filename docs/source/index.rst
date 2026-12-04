@@ -128,14 +128,10 @@ Documentation
    :maxdepth: 2
    :caption: API Reference
 
-   modules
-
-.. toctree::
-   :maxdepth: 1
-   :caption: Development
-
-   model_sharing_development
-
+   meganorm.src
+   meganorm.utils
+   meganorm.plots
+   meganorm.layouts
 
 Citation
 --------

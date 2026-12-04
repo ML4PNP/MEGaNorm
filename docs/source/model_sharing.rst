@@ -1,5 +1,5 @@
-Share a MEGaNorm reference model locally
-========================================
+Share and adapt a MEGaNorm reference model
+==============================================
 
 A MEGaNorm reference model starts with local recordings and their participant
 information. Describe the datasets, choose a scientific Config, extract
@@ -159,6 +159,178 @@ analysis directory. To load a copied archive, use
 internal consistency; an independently retained digest identifies the expected
 archive. Existing export destinations are never overwritten.
 
+Publish and fetch a released model
+----------------------------------
+
+Install the optional sharing dependencies and authenticate with Hugging Face:
+
+.. code-block:: bash
+
+   python -m pip install --upgrade 'meganorm[sharing]'
+   hf auth login
+
+Sharing supports ``huggingface_hub>=2.5.0,<2.6.0``. This permits updates within
+2.5 while keeping one supported SDK series. Local modeling, export and loading
+do not require the Hub client. Restart an existing notebook kernel after
+upgrading the environment.
+
+Create a public, ungated model repository whose name matches the exported
+``model_id``. Your account must have write access. MEGaNorm checks the repository
+identity and access; it does not create repositories or change their visibility.
+Use the SDK's normal local authentication or ``HF_TOKEN`` outside your notebook.
+Never put credentials into model metadata or notebook cells.
+
+Publish the exported archive, then fetch the reference:
+
+.. code-block:: python
+
+   reference_release = Share.push(bundle, metadata_reviewed=True)
+   loaded_model = Share.fetch(
+       "your-account/sensor-meg-reference", version="0.1.0",
+       cache_dir="shared_model_cache",
+   )
+
+``Share.push`` accepts a ModelBundle or archive path. It validates a private
+snapshot and publishes those exact bytes. Public dataset descriptions, the
+scientific Config and fitted model state travel together; no pipeline or
+preprocessing arguments are supplied to push. Retain the exported bundle and
+returned release receipt for reproducible reuse and recovery.
+
+``Share.fetch`` returns an ordinary fitted NormativeModel directly. Pass its
+Config to Pipeline and use its usual prediction or HBR adaptation methods.
+Recipients do not need the producer's output directory or participant data.
+The name/version request resolves to exact source commits and a bundle digest.
+To reuse a previously retained exact receipt, call ``Share.fetch(reference_release)``.
+There is no implicit latest-version selection.
+
+Optional Zenodo archiving
+~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The same push can also archive the identical bundle on Zenodo. Select one of
+these choices before the first publication of each model/version:
+
+.. list-table:: Publication destinations
+   :header-rows: 1
+   :widths: 35 65
+
+   * - Argument
+     - Result
+   * - ``zenodo=None`` (default)
+     - Hugging Face alone; no Zenodo client or archive operation.
+   * - ``zenodo="production"``
+     - Hugging Face and a published Zenodo version record.
+   * - ``zenodo="sandbox"``
+     - Hugging Face and a Zenodo sandbox test record. Hugging Face still uses its real public service.
+
+For example, replace the push above with:
+
+.. code-block:: python
+
+   reference_release = Share.push(
+       bundle, zenodo="production", metadata_reviewed=True,
+   )
+   print(reference_release.zenodo.version_doi)
+
+Configure ``ZENODO_TOKEN`` for production or ``ZENODO_SANDBOX_TOKEN`` for sandbox
+outside the notebook. Use an account with deposit upload/publication permissions.
+The two environments have separate credentials. Public record and model
+read/download requests are anonymous.
+
+The destination choice is fixed for that release version. A completed Hub-only
+version cannot be changed in place to add Zenodo, and an interrupted dual-provider
+operation cannot be downgraded to Hub-only. Export a new version to change the
+choice. Repeating the same bundle and destination resumes or verifies that exact
+release; conflicting bytes for an existing version are rejected.
+
+A successful call returns a PublishedRelease containing the exact Hub references,
+bundle digest and optional Zenodo version reference. Completion means all
+selected destinations were verified. The bundle itself is not rewritten to
+insert its own DOI or source commit.
+
+To publish a later archived version of the same model, pass the previous completed
+release so the archive stays in the same Zenodo version family:
+
+.. code-block:: python
+
+   next_release = Share.push(
+       next_bundle, zenodo="production", previous=reference_release,
+       metadata_reviewed=True,
+   )
+
+The previous release must have an archive in the selected environment and belong
+to the same model. A child published under its own model ID begins its own family;
+it does not use this argument. Its scientific parent is already captured by
+transfer or extension.
+
+Exact downloads and offline reuse
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Fetch by repository/version, a PublishedRelease, or an exact Zenodo version DOI
+or ZenodoReference. A concept DOI identifies a family rather than one version
+and is not accepted. The cache verifies identity, inventory, size and digest
+before loading the supported model state. Local paths are not part of public
+source receipts.
+
+.. code-block:: python
+
+   loaded_from_receipt = Share.fetch(
+       reference_release, cache_dir="shared_model_cache",
+   )
+   offline_model = Share.fetch(
+       reference_release, cache_dir="shared_model_cache", offline=True,
+   )
+
+Offline fetch re-verifies saved receipts and bytes without constructing provider
+clients. A missing, damaged or inconsistent entry raises an error. When a release
+has a verified Zenodo reference, an availability failure on the Hub may fall
+back to that exact archive. Access denial, changed bytes and incompatible models
+remain errors. Hub-only releases have no archival fallback.
+
+Preview and recover publication
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+.. code-block:: python
+
+   preview = Share.push(bundle, zenodo=None, dry_run=True)
+   print(preview)
+
+Dry run validates locally and reports the intended identity, files, destinations
+and metadata-review state. It makes no provider calls and writes no publication
+journal. It cannot certify remote permissions or availability.
+
+If a push is interrupted, keep the same exported archive and repeat the same
+request. The default local journal is retained under the user's MEGaNorm cache;
+``state_dir=`` can choose another private location. Cooperating publishers use
+conditional remote state as well as a local lock. No unfinished reservation
+expires automatically.
+
+.. list-table:: Recovery behavior
+   :header-rows: 1
+   :widths: 35 65
+
+   * - Situation
+     - Action
+   * - Same release already complete
+     - Verify it and return its existing receipt.
+   * - Permission denied
+     - Correct access and retry the same bundle and destination.
+   * - Remote archive create/publish result uncertain
+     - Reconcile the existing operation; do not create or publish another record blindly.
+   * - Local journal lost after a Zenodo draft was created
+     - Recover the exact draft through ``draft_id=`` after inspecting the account.
+   * - Local journal lost before a reservation started work
+     - Use ``recover_reserved=True`` to reclaim the observed reservation conditionally.
+   * - Verified Hub payload recorded, local journal lost
+     - Repeat the Hub-only push to verify its payload and finish immutable release metadata.
+   * - Another version is still being published
+     - Finish that operation before starting the next version in the repository.
+
+Publication across two services is not an atomic transaction. Already uploaded
+model bytes can be public even when the coordinated release is incomplete.
+MEGaNorm preserves recoverable state and reports the failure; it does not delete
+published artifacts or report incomplete work as successful.
+
+
 Predict through the same model API
 ----------------------------------
 
@@ -204,8 +376,8 @@ vector sizes match the fitted basis, linear effects with fixed slopes and option
 random intercepts, and linear, polynomial or B-spline bases. Ordinary BLR is
 supported too. Standardization and identity scalers (``"id"`` or ``"none"``) are accepted. Unsupported
 custom definitions are rejected without substituting a different model.
-Transfer and extension support HBR; BLR adaptation and network publication are
-not exposed by this local interface. The current pipeline bundle schema is 2.
+Transfer and extension support HBR; BLR adaptation is not exposed by this
+interface. The current pipeline bundle schema is 2.
 Regenerate experimental schema-1 bundles from their fitted models; there is no
 legacy schema or model-only archive compatibility layer.
 
@@ -299,7 +471,8 @@ Share a child and retain its direct parent
        model_id="your-account/sensor-meg-local", version="0.1.0",
        metadata=local_metadata, metadata_reviewed=True,
    )
-   restored_local_model = Share.load(local_bundle)
+   local_release = Share.push(local_bundle, metadata_reviewed=True)
+   restored_local_model = Share.fetch(local_release)
    restored_predictions = restored_local_model.predict(evaluation_features)
    print(restored_local_model.manifest.lineage)
 
@@ -308,11 +481,14 @@ bundle checksum, plus the synthetic count for extension. It carries its own
 usable fitted state: loading and prediction do not fetch or require its parent.
 Only the direct parent is recorded; no nested model archive or participant
 history is included. Each new child release needs its own identity/version and
-reviewed descriptions. The same export/load calls apply to extended models.
+reviewed descriptions. The same export/push/fetch calls apply to extended models.
+Use ``Share.load(local_bundle)`` for local reuse without publication. A fetched
+parent's exact source reference is retained automatically in the child's lineage;
+loading the child does not require contacting that source.
 
 Export the original reference before producing a shareable child, as above.
-Successful export retains a private release receipt, and loaded references
-already have one. Adaptation snapshots that receipt; re-exporting the parent
+Successful export retains a private release receipt, and loaded or fetched
+references already have one. Adaptation snapshots that receipt; re-exporting the parent
 later cannot change an existing child's ancestry. An unreleased reference can
 still be adapted locally, but exporting it later cannot establish the exact
 release used by that earlier child; export first and repeat the adaptation.

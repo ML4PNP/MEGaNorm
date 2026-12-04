@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import pytest
 
 pytest.importorskip("huggingface_hub")
-from huggingface_hub.utils import httpx
+import httpx2 as httpx
 import huggingface_hub
 from huggingface_hub import CommitOperationAdd
 
@@ -112,9 +112,6 @@ def sdk_boundary(monkeypatch):
     monkeypatch.setattr(sdk_http.time, "sleep", lambda seconds: None)
 
     def handler(request):
-        # Respond using the client's actual HTTP stack, including an older
-        # factory accidentally supplied to a newer SDK.
-        httpx = importlib.import_module(type(request).__module__.split(".")[0])
         request.read()
         requests.append(request)
         if request.url.path.endswith("/preupload/main"):
@@ -181,17 +178,10 @@ def sdk_boundary(monkeypatch):
         raise AssertionError(f"Unexpected HTTP path: {request.url.path}")
 
     # Exercise the production factory and hooks. Replace only the network
-    # boundary for both HTTP stacks; no request can leave this test process.
-    for module_name in {"httpx", httpx.__name__}:
-        try:
-            request_http = importlib.import_module(module_name)
-        except ModuleNotFoundError:
-            continue
-        monkeypatch.setattr(
-            request_http.HTTPTransport,
-            "handle_request",
-            lambda _, request: handler(request),
-        )
+    # boundary; no request can leave this test process.
+    monkeypatch.setattr(
+        httpx.HTTPTransport, "handle_request", lambda _, request: handler(request)
+    )
     from meganorm.sharing import _hf_upload as worker
 
     http = worker._client_factory()

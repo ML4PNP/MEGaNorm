@@ -44,7 +44,9 @@ autodoc_typehints = "description"
 autodoc_typehints_format = "short"
 
 templates_path = ["_templates"]
-exclude_patterns = []
+# The index links maintained API pages directly. Ignore legacy generated stubs
+# that may remain locally but are not part of a clean checkout.
+exclude_patterns = ["modules.rst", "meganorm.rst"]
 
 
 # -- Options for HTML output -------------------------------------------------

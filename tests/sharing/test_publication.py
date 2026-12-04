@@ -1,14 +1,14 @@
 """Coordinator contracts at the existing SDK and HTTP transport boundaries."""
 
-import copy
-import importlib
 import json
-from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
+import numpy as np
+from pcntoolkit import HBR
+from API.test_pipeline_provenance import cohorts, dataset, FEATURE
 
-from meganorm.sharing.publication import push as push_bundle
+from meganorm.API import Share
 from meganorm.sharing.errors import (
     AuthorizationError,
     IncompletePublicationError,
@@ -34,13 +34,10 @@ class ArchiveService(ZenodoService):
         return super().open(request, timeout=timeout)
 
 
-@pytest.fixture
-def providers(monkeypatch, tmp_path):
+def install_hub(monkeypatch, hub):
     import huggingface_hub
-    from meganorm.sharing import huggingface, zenodo
+    from meganorm.sharing import huggingface
 
-    hub = HubService(tmp_path)
-    archive = ArchiveService()
     monkeypatch.setattr(huggingface_hub, "HfApi", lambda **kwargs: hub)
     monkeypatch.setattr(huggingface, "_open_public", hub.download)
     monkeypatch.setattr(
@@ -48,14 +45,27 @@ def providers(monkeypatch, tmp_path):
         "_create_commit",
         lambda self, *a, **kw: self._call(hub.create_commit, *a, **kw),
     )
+
+
+@pytest.fixture
+def providers(monkeypatch, tmp_path):
+    from meganorm.sharing import zenodo
+
+    hub = HubService(tmp_path)
+    archive = ArchiveService()
+    install_hub(monkeypatch, hub)
     monkeypatch.setattr(zenodo, "build_opener", lambda *args: archive)
     monkeypatch.setenv("ZENODO_SANDBOX_TOKEN", ZTOKEN)
     return hub, archive
 
 
 def push(bundle, tmp_path, **kwargs):
-    return push_bundle(
-        bundle, state_dir=tmp_path / "state", metadata_reviewed=True, **kwargs
+    return Share.push(
+        bundle,
+        state_dir=tmp_path / "state",
+        metadata_reviewed=True,
+        zenodo=kwargs.pop("zenodo", "sandbox"),
+        **kwargs,
     )
 
 
@@ -63,48 +73,82 @@ def mutations(archive):
     return [c for c in archive.calls if c[0] != "GET"]
 
 
+@pytest.mark.parametrize("destination", [None, "sandbox"])
 def test_publication_returns_matching_exact_provider_receipts(
-    providers, bundles, tmp_path
+    providers, bundles, tmp_path, monkeypatch, destination
 ):
     hub, archive = providers
     bundle = bundles()
-    release = push(bundle, tmp_path)
+    if destination is None:
+        from meganorm.sharing.zenodo import ZenodoTransport
+
+        def forbidden(*args, **kwargs):
+            pytest.fail("Hub-only publication constructed a Zenodo client")
+
+        monkeypatch.setattr(ZenodoTransport, "__init__", forbidden)
+    release = push(bundle, tmp_path, zenodo=destination)
     assert release.status == "complete"
     assert release.bundle_sha256 == bundle.bundle_sha256
-    assert archive.bytes[release.zenodo.record_id] == bundle.path.read_bytes()
     assert (
         hub.snapshots[release.huggingface.commit]["releases/1.0.0/model.zip"]
         == bundle.path.read_bytes()
     )
-    record = archive.deposits[release.zenodo.record_id]
-    assert (
-        release.huggingface.commit
-        in record["metadata"]["related_identifiers"][0]["identifier"]
-    )
+    if destination is not None:
+        assert archive.bytes[release.zenodo.record_id] == bundle.path.read_bytes()
+        record = archive.deposits[release.zenodo.record_id]
+        assert (
+            release.huggingface.commit
+            in record["metadata"]["related_identifiers"][0]["identifier"]
+        )
+    else:
+        assert release.zenodo is None and not archive.calls
     writes = len(mutations(archive))
-    assert push(bundle, tmp_path) == release
+    assert push(bundle, tmp_path, zenodo=destination) == release
+    assert push(bundle, tmp_path / "other-machine", zenodo=destination) == release
     assert len(mutations(archive)) == writes
     journal = b"".join(p.read_bytes() for p in (tmp_path / "state").rglob("*.json"))
     assert ZTOKEN.encode() not in journal
     assert b"PRIVATE_" not in journal
 
 
-def test_dry_run_and_unreviewed_metadata_never_mutate(providers, bundles, tmp_path):
+@pytest.mark.parametrize("destination", [None, "sandbox", "production"])
+def test_dry_run_and_unreviewed_metadata_never_mutate(
+    providers, bundles, tmp_path, monkeypatch, destination
+):
+    from meganorm.API import Share
+    from meganorm.sharing.huggingface import HuggingFaceTransport
+    from meganorm.sharing.zenodo import ZenodoTransport
+
     hub, archive = providers
     bundle = bundles()
-    preview = push_bundle(bundle, dry_run=True)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Dry run or unreviewed publication constructed a provider client")
+
+    monkeypatch.setattr(HuggingFaceTransport, "__init__", forbidden)
+    monkeypatch.setattr(ZenodoTransport, "__init__", forbidden)
+    preview = Share.push(
+        bundle, dry_run=True, zenodo=destination, state_dir=tmp_path / "state"
+    )
     assert preview.bundle_sha256 == bundle.bundle_sha256
+    assert preview.zenodo == destination
     assert not preview.metadata_ready
     with pytest.raises(PrivacyError):
-        push_bundle(bundle, state_dir=tmp_path / "state")
-    assert hub.attempts == 0 and mutations(archive) == []
+        Share.push(bundle, zenodo=destination, state_dir=tmp_path / "state")
+    assert not (tmp_path / "state").exists()
+    assert not hub.calls and not archive.calls
 
 
 @pytest.mark.parametrize(
-    "point", ["create", "payload", "upload", "publish", "descriptor", "receipt"]
+    "destination,point",
+    [
+        ("sandbox", point)
+        for point in ("create", "payload", "upload", "publish", "descriptor", "receipt")
+    ]
+    + [(None, point) for point in ("payload", "descriptor", "receipt")],
 )
 def test_interrupted_mutations_resume_without_duplicate_archive(
-    providers, bundles, tmp_path, point
+    providers, bundles, tmp_path, point, destination
 ):
     hub, archive = providers
     bundle = bundles()
@@ -144,18 +188,14 @@ def test_interrupted_mutations_resume_without_duplicate_archive(
 
     hub.create_commit = commit
     with pytest.raises(KeyboardInterrupt):
-        push(bundle, tmp_path)
+        push(bundle, tmp_path, zenodo=destination)
     archive.after = None
-    release = push(bundle, tmp_path)
+    release = push(bundle, tmp_path, zenodo=destination)
     assert release.status == "complete"
-    assert len(archive.deposits) == 1
-    assert (
-        sum(
-            method == "POST" and path.endswith("/publish")
-            for method, path in archive.calls
-        )
-        == 1
-    )
+    assert len(archive.deposits) == (destination is not None)
+    assert sum(
+        method == "POST" and path.endswith("/publish") for method, path in archive.calls
+    ) == (destination is not None)
 
 
 def test_changed_bundle_version_conflicts_before_new_archive(
@@ -203,14 +243,14 @@ def test_second_version_uses_existing_archive_and_rejects_older_version_conflict
 ):
     _, archive = providers
     first = push(bundles(), tmp_path)
-    second = push(bundles(version="2.0.0"), tmp_path, previous=first.zenodo)
+    second = push(bundles(version="2.0.0"), tmp_path, previous=first)
     assert second.zenodo.record_id != first.zenodo.record_id
     assert len(archive.deposits) == 2
     with pytest.raises(VersionConflictError):
         push(
             bundles(description="Conflicting historical version"),
             tmp_path,
-            previous=second.zenodo,
+            previous=second,
         )
     assert len(archive.deposits) == 2
 
@@ -314,11 +354,11 @@ def test_interrupted_inherited_version_draft_recovers_exact_id(
 
     archive.after = stop
     with pytest.raises(KeyboardInterrupt):
-        push(second_bundle, tmp_path, previous=first.zenodo)
+        push(second_bundle, tmp_path, previous=first)
     archive.after = None
     assert archive.deposits["102"]["metadata"]["version"] == "1.0.0"
     destination = tmp_path / "other-machine" if lost_journal else tmp_path
-    recovered = push(second_bundle, destination, draft_id="102", previous=first.zenodo)
+    recovered = push(second_bundle, destination, draft_id="102", previous=first)
     assert recovered.version == "2.0.0"
     assert len(archive.deposits) == 2
     assert sum(m == "POST" and p.endswith("/newversion") for m, p in archive.calls) == 1
@@ -392,7 +432,7 @@ def test_empty_archive_account_cannot_start_another_model_family(
     first = push(bundles(), tmp_path)
     monkeypatch.setattr(ZenodoTransport, "list_model_versions", lambda *args: [])
     count = hub.attempts
-    for previous in [None, first.zenodo]:
+    for previous in [None, first]:
         with pytest.raises((VersionConflictError, IntegrityError)):
             push(bundles(version="2.0.0"), tmp_path, previous=previous)
     assert hub.attempts == count and len(archive.deposits) == 1
@@ -404,7 +444,169 @@ def test_completed_receipt_is_stable_after_other_versions_and_journal_loss(
     hub, _ = providers
     first_bundle = bundles()
     first = push(first_bundle, tmp_path)
-    push(bundles(version="2.0.0"), tmp_path, previous=first.zenodo)
+    push(bundles(version="2.0.0"), tmp_path, previous=first)
     hub.advance(hub.snapshots[hub.head])
     assert push(first_bundle, tmp_path) == first
     assert push(first_bundle, tmp_path / "other-machine") == first
+
+
+@pytest.mark.parametrize("destination", [None, "sandbox"])
+def test_release_destination_cannot_change_during_recovery_or_after_completion(
+    providers, bundles, tmp_path, destination
+):
+    hub, archive = providers
+    bundle = bundles()
+    original = hub.create_commit
+
+    def stop_after_payload(*args, **kwargs):
+        result = original(*args, **kwargs)
+        if any(op.path_in_repo.endswith("/model.zip") for op in args[1]):
+            raise KeyboardInterrupt()
+        return result
+
+    hub.create_commit = stop_after_payload
+    with pytest.raises(KeyboardInterrupt):
+        push(bundle, tmp_path, zenodo=destination)
+    hub.create_commit = original
+    other = "sandbox" if destination is None else None
+    for completed in (False, True):
+        if completed:
+            push(bundle, tmp_path, zenodo=destination)
+        writes = hub.attempts, len(mutations(archive))
+        for directory in (tmp_path, tmp_path / "other-machine"):
+            with pytest.raises((VersionConflictError, IncompletePublicationError)):
+                push(bundle, directory, zenodo=other)
+        assert (hub.attempts, len(mutations(archive))) == writes
+
+
+def test_hub_payload_can_finish_after_losing_local_state(providers, bundles, tmp_path):
+    hub, archive = providers
+    bundle = bundles()
+    original = hub.create_commit
+
+    def stop_after_payload_receipt(*args, **kwargs):
+        result = original(*args, **kwargs)
+        document = hub.snapshots[hub.head].get("meganorm-publication.json")
+        if document and json.loads(document)["phase"] == "payload":
+            raise KeyboardInterrupt()
+        return result
+
+    hub.create_commit = stop_after_payload_receipt
+    with pytest.raises(KeyboardInterrupt):
+        push(bundle, tmp_path, zenodo=None)
+    payload = next(
+        commit
+        for commit, files in hub.snapshots.items()
+        if "releases/1.0.0/model.zip" in files
+    )
+    hub.create_commit = original
+    release = push(bundle, tmp_path / "other-machine", zenodo=None)
+    assert release.huggingface.commit == payload
+    assert release.zenodo is None and not archive.calls
+
+
+@pytest.mark.parametrize(
+    "destination,operation", [(None, "transfer"), ("sandbox", "extend")]
+)
+def test_fetched_model_runs_pipeline_adapts_and_publishes_a_self_contained_child(
+    tmp_path, providers, cohorts, monkeypatch, destination, operation
+):
+    from meganorm.API import Config, NormativeModel, Pipeline
+    from .test_share import PUBLIC
+    from meganorm.sharing.huggingface import HuggingFaceTransport
+    from meganorm.sharing.zenodo import ZenodoTransport
+
+    hub, _ = providers
+    reference_features = Pipeline(
+        config=Config(), output_dir=tmp_path / "reference_features", progress=False
+    ).run(cohorts)
+    model = NormativeModel(
+        estimator=HBR(cores=1, chains=2, draws=20, tune=20, progressbar=False),
+        covariates=["age"],
+        batch_effects=["sex", "site"],
+        output_dir=tmp_path / "reference_model",
+        save_models=False,
+        save_plots=False,
+        evaluate=False,
+    )
+    model.fit(reference_features, responses=[FEATURE], train_fraction=None)
+    bundle = Share.export(
+        model,
+        output_dir=tmp_path / "reference_bundle",
+        model_id=hub.repo_id,
+        version="0.1.0",
+        metadata=PUBLIC,
+        metadata_reviewed=True,
+    )
+    release = Share.push(
+        bundle,
+        zenodo=destination,
+        state_dir=tmp_path / "publication",
+        metadata_reviewed=True,
+    )
+    loaded = Share.fetch(
+        release.model_id, version=release.version, cache_dir=tmp_path / "cache"
+    )
+    assert type(loaded) is NormativeModel
+    assert loaded.recipe == model.recipe and loaded.capabilities == model.capabilities
+    original_predictions = model.predict(reference_features)
+    fetched_predictions = loaded.predict(reference_features)
+    for field in ("predictions", "z_scores"):
+        np.testing.assert_allclose(
+            getattr(original_predictions, field), getattr(fetched_predictions, field)
+        )
+    local = Pipeline(
+        config=loaded.config, output_dir=tmp_path / "local_features", progress=False
+    ).run(dataset(tmp_path, "local", site="site_c", offset=100))
+    settings = {"n_synth_samples": 48} if operation == "extend" else {}
+    child = getattr(loaded, operation)(local, output_dir=tmp_path / "child", **settings)
+    evaluation = Pipeline(
+        config=child.config, output_dir=tmp_path / "evaluation_features", progress=False
+    ).run(dataset(tmp_path, "evaluation", site="site_c", offset=200))
+    expected = child.predict(evaluation)
+    child_bundle = Share.export(
+        child,
+        output_dir=tmp_path / "child_bundle",
+        model_id="consumer/local",
+        version="0.1.0",
+        metadata=PUBLIC,
+        metadata_reviewed=True,
+    )
+    child_hub = HubService(tmp_path)
+    child_hub.repo_id = child_bundle.model_id
+    install_hub(monkeypatch, child_hub)
+    child_release = Share.push(
+        child_bundle,
+        zenodo=destination,
+        state_dir=tmp_path / "publication",
+        metadata_reviewed=True,
+    )
+    restored = Share.fetch(child_release, cache_dir=tmp_path / "cache")
+    assert type(restored) is NormativeModel
+    assert restored.recipe == model.recipe == child.recipe
+    assert restored.manifest.lineage.operation == operation
+    parent = restored.manifest.lineage.parent
+    assert (parent.model_id, parent.version, parent.bundle_sha256, parent.source) == (
+        release.model_id,
+        release.version,
+        release.bundle_sha256,
+        release.huggingface,
+    )
+    actual = restored.predict(evaluation)
+    for field in ("predictions", "z_scores"):
+        np.testing.assert_allclose(
+            getattr(expected, field), getattr(actual, field), rtol=1e-6, atol=1e-8
+        )
+    assert restored._fit_provenance is None
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Offline fetch constructed a provider client")
+
+    monkeypatch.setattr(HuggingFaceTransport, "__init__", forbidden)
+    monkeypatch.setattr(ZenodoTransport, "__init__", forbidden)
+    offline = Share.fetch(child_release, cache_dir=tmp_path / "cache", offline=True)
+    assert offline.bundle_sha256 == child_release.bundle_sha256
+    assert (
+        Share.fetch(release, cache_dir=tmp_path / "cache", offline=True).recipe
+        == model.recipe
+    )

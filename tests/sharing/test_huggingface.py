@@ -14,7 +14,7 @@ from types import SimpleNamespace
 import pytest
 
 pytest.importorskip("huggingface_hub")
-from huggingface_hub.utils import httpx
+import httpx2 as httpx
 from huggingface_hub import CommitOperationAdd
 from huggingface_hub.errors import HfHubHTTPError
 

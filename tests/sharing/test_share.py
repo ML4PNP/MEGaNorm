@@ -128,16 +128,13 @@ def test_export_checks_provenance_review_and_fitted_contract(shared_fit, tmp_pat
     assert not (tmp_path / "out").exists()
 
 
-def test_replaced_public_apis_are_removed_and_network_stage_is_explicit():
+def test_replaced_public_apis_are_removed():
     import meganorm.API as api
     import meganorm.sharing as sharing
 
     assert not hasattr(api, "SharedNormativeModel")
     assert not hasattr(sharing, "hbr_template")
     assert not hasattr(sharing, "export_model")
-    for method in (Share.push, Share.fetch):
-        with pytest.raises(NotImplementedError, match="Stage 5"):
-            method("unused")
 
 
 def test_units_are_optional_dataset_metadata_and_conflicts_are_fatal(tmp_path):

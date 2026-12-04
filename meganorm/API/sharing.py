@@ -1,4 +1,4 @@
-"""Local export and restoration of complete MEGaNorm pipeline models."""
+"""Export, publish and restore complete MEGaNorm pipeline models."""
 
 import copy
 import json
@@ -25,7 +25,7 @@ from .modeling import NormativeModel
 
 
 class Share:
-    """Export a fitted NormativeModel and load the same public model type."""
+    """Share fitted NormativeModels and restore the same public model type."""
 
     @staticmethod
     def export(
@@ -253,15 +253,61 @@ class Share:
         return model
 
     @staticmethod
-    def push(*args, **kwargs):
-        """Publication of pipeline bundles is introduced in the transport stage."""
-        raise NotImplementedError(
-            "Pipeline-bundle publication is scheduled for Stage 5; export locally with Share.export."
+    def push(
+        bundle,
+        *,
+        zenodo=None,
+        metadata_reviewed=False,
+        dry_run=False,
+        previous=None,
+        state_dir=None,
+        draft_id=None,
+        recover_reserved=False,
+        limits=DEFAULT_LIMITS,
+    ):
+        """Publish an exported bundle to Hugging Face and optionally Zenodo.
+
+        Use an existing public, ungated Hub repository matching the model ID.
+        Choose zenodo=None, "production" or "sandbox" before the first push of
+        each version. Repeating the same request resumes or verifies that exact
+        release. A new archived version of the same model uses its previous
+        PublishedRelease; child-model ancestry is captured automatically.
+        dry_run validates locally without provider calls or publication writes.
+        """
+        from meganorm.sharing.publication import push
+
+        return push(
+            bundle,
+            zenodo=zenodo,
+            metadata_reviewed=metadata_reviewed,
+            dry_run=dry_run,
+            previous=previous,
+            state_dir=state_dir,
+            draft_id=draft_id,
+            recover_reserved=recover_reserved,
+            limits=limits,
         )
 
     @staticmethod
-    def fetch(*args, **kwargs):
-        """Fetching pipeline bundles is introduced in the transport stage."""
-        raise NotImplementedError(
-            "Pipeline-bundle fetching is scheduled for Stage 5; load a local archive with Share.load."
+    def fetch(
+        reference, *, version=None, cache_dir=None, offline=False, limits=DEFAULT_LIMITS
+    ):
+        """Fetch and restore an ordinary fitted NormativeModel.
+
+        Supply a repository ID and explicit release version, a PublishedRelease,
+        or an exact Zenodo version DOI/reference. Offline mode verifies a saved
+        cache entry without contacting either service. Use the returned Config
+        with Pipeline, then the ordinary predict/transfer/extend methods.
+        """
+        from meganorm.sharing.cache import fetch
+
+        return Share.load(
+            fetch(
+                reference,
+                version=version,
+                cache_dir=cache_dir,
+                offline=offline,
+                limits=limits,
+            ),
+            limits=limits,
         )
