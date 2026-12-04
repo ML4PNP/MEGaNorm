@@ -79,6 +79,30 @@ the same person under different source roots or identifiers. A plain DataFrame
 can still be fitted locally; its model has no captured recipe and ``model.config``
 raises an explanatory error.
 
+Split extracted participants
+----------------------------
+
+Use ``features.train_test_split(train_fraction=0.8, stratify=model.batch_effects,
+random_state=42)`` to obtain independent training and test FeatureDatasets.
+The method validates the full source before deriving subset provenance, retains
+unchanged values, recipe and measurement units, and restricts membership and
+row metadata to each subset. Both subsets preserve source row order. Their
+paths still identify the original extraction files; those files are unchanged.
+
+Stratification uses joint categorical groups, reports insufficient group sizes,
+and ensures every test batch label is represented in training. It is optional
+for general splitting; model prediction still validates supported categories.
+No imputation, scaling or other learned transformation runs during the split.
+The alpha method requires one row per known participant and rejects repeated
+physical membership rather than splitting that person across subsets. It cannot
+recognize a person recorded under unrelated roots or identifiers.
+
+Only training rows should enter transfer or extension. Ordinary per-recording
+processing may run before this split; any future learned cross-participant
+preprocessing would require a separate training-only fit and test apply step.
+Manually slicing ``features.data`` does not update provenance and cannot replace
+this method. A provenance-free table cannot be upgraded by splitting it.
+
 Multi-dataset outputs
 ---------------------
 

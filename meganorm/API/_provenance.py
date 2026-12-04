@@ -5,7 +5,7 @@ certification for user-supplied scientific labels. Publication validates and
 reviews the portable projection independently.
 """
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from hashlib import sha256
 from importlib import metadata
 import json
@@ -279,6 +279,31 @@ class _Provenance:
     def overlaps(self, other):
         """Detect known local participants independently of display ID format."""
         return bool(self._participant_keys & other._participant_keys)
+
+    def subset(self, source, feature_names, index):
+        """Derive membership only from verified, unchanged source rows."""
+        if set(source.columns) != {name for name, _ in self._columns}:
+            raise ValueError("Feature columns changed since pipeline extraction.")
+        self.validate(source, feature_names, source.columns)
+        data = source.loc[index]
+        names = set(data.dataset) if "dataset" in data else dict(self._dataset_roots)
+        roots = tuple(pair for pair in self._dataset_roots if pair[0] in names)
+        members = {
+            (
+                row.get("dataset", next(iter(names)) if len(names) == 1 else None),
+                str(row.get("source_participant_id", label)),
+            )
+            for label, row in data.iterrows()
+        }
+        return replace(
+            self,
+            _columns=tuple((name, _column_digest(data[name])) for name in data),
+            _dataset_profiles=tuple(p for p in self._dataset_profiles if p[0] in names),
+            _dataset_roots=roots,
+            _participant_keys=_participant_keys(data, roots),
+            _row_profiles=tuple(p for p in self._row_profiles if p[:2] in members),
+            _dataset_units=tuple(p for p in self._dataset_units if p[0] in names),
+        )
 
     def fitting_keys(self, data, participant_id, ids):
         """Retain only participants actually fitted, using verified physical identity."""

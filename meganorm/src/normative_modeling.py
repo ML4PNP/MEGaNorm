@@ -497,6 +497,28 @@ def prepare_nm_data(
     return reference_data
 
 
+def _parameter_diagnostics(idata):
+    """Shared ArviZ calculation over posterior parameters, without mutation."""
+    if idata is None or "posterior" not in idata:
+        raise ValueError("MCMC diagnostics require posterior samples.")
+    posterior = idata["posterior"]
+    if isinstance(posterior, xr.DataTree):
+        posterior = posterior.to_dataset()
+    variables = [
+        name
+        for name, value in posterior.data_vars.items()
+        if "observations" not in value.dims
+    ]
+    if not variables or not all(
+        posterior.sizes.get(dim, 0) > 0 for dim in ("chain", "draw")
+    ):
+        raise ValueError(
+            "MCMC diagnostics require parameter samples with chain and draw dimensions."
+        )
+    summary = az.summary(posterior[variables], kind="diagnostics", round_to="none")
+    return summary.reindex(columns=["r_hat", "ess_bulk", "ess_tail", "mcse_sd"])
+
+
 def model_diagnostics(
     models_path,
     save_path,
@@ -541,7 +563,7 @@ def model_diagnostics(
 
         idata_path = os.path.join(models_path, model, "idata.nc")
         idata = az.from_netcdf(idata_path)
-        summary = az.summary(idata)
+        summary = _parameter_diagnostics(idata)
 
         for param, row in summary.iterrows():
             records.append(

@@ -100,6 +100,11 @@ fixes should include focused tests where applicable. GitHub Actions runs the
 suite excluding ``slow`` tests on pushes and pull requests. Manually dispatch
 the Tests workflow to run the HBR workflow and IRASA decomposition checks as well.
 
+Live sharing acceptance is optional and creates public synthetic releases. See
+[the acceptance guide](docs/source/sharing_acceptance.rst) for designated
+repositories, persistent retry state and separate sandbox opt-in. Ordinary tests
+do not publish models.
+
 Run tests from the repository checkout. On native Windows, tests that create
 filenames forbidden by Windows or exercise POSIX FreeSurfer shell/executable
 fixtures are skipped. Portable path-validation and source-localization unit

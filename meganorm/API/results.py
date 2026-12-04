@@ -1,6 +1,8 @@
 """Small result containers; mutating a table does not update saved files."""
 
 from dataclasses import dataclass, field
+import copy
+from numbers import Real
 from pathlib import Path
 from typing import Any
 import pandas as pd
@@ -42,6 +44,109 @@ class FeatureDataset:
     def to_dataframe(self):
         """Return an independent copy for analysis or filtering."""
         return self.data.copy(deep=True)
+
+    def train_test_split(self, *, train_fraction=0.8, stratify=None, random_state=42):
+        """Split extracted participants while retaining verified provenance.
+
+        Return independent training and test FeatureDatasets in source row order.
+        ``stratify`` names categorical columns, normally the fitted model's
+        ``batch_effects``. Their joint groups must support the requested split.
+        No rows are dropped and no transformations are learned. Repeated rows
+        for the same known participant must be resolved before splitting.
+
+        The subset tables and summaries describe selected participants; paths
+        still refer to the original extraction files, which are not rewritten.
+        """
+        from sklearn.model_selection import train_test_split
+
+        if (
+            isinstance(train_fraction, bool)
+            or not isinstance(train_fraction, Real)
+            or not 0 < train_fraction < 1
+        ):
+            raise ValueError("train_fraction must be between zero and one.")
+        if self._provenance is None:
+            raise ValueError("Splitting requires captured pipeline provenance.")
+        record = self._provenance
+        # Validate before deriving a new provenance record or choosing rows.
+        record.subset(self.data, self.feature_names, self.data.index)
+        if len(record._participant_keys) != len(self.data):
+            raise ValueError(
+                "Splitting requires one row per known participant; resolve repeated recordings first."
+            )
+        if isinstance(stratify, str):
+            raise ValueError("stratify must be a sequence of categorical column names.")
+        columns = tuple(stratify) if stratify is not None else ()
+        if any(not isinstance(c, str) or c not in self.data for c in columns) or len(
+            set(columns)
+        ) != len(columns):
+            raise ValueError("stratify must name distinct existing columns.")
+        labels = None
+        if columns:
+            values = self.data.loc[:, list(columns)]
+            if (
+                values.isna().any().any()
+                or values.astype(str).apply(lambda s: s.str.strip().eq("")).any().any()
+            ):
+                raise ValueError("Stratification labels must be present and nonempty.")
+            labels = pd.factorize(pd.MultiIndex.from_frame(values.astype(str)))[0]
+        try:
+            train, test = train_test_split(
+                range(len(self.data)),
+                train_size=float(train_fraction),
+                stratify=labels,
+                random_state=random_state,
+            )
+        except ValueError as error:
+            raise ValueError(
+                "Cannot split these participants with the requested fraction, strata and random_state; each stratum needs enough participants."
+            ) from error
+        train_data, test_data = (self.data.iloc[sorted(rows)] for rows in (train, test))
+        for name in columns:
+            if not set(test_data[name].astype(str)) <= set(
+                train_data[name].astype(str)
+            ):
+                raise ValueError(
+                    "Test batch labels must be represented in the training subset."
+                )
+
+        def subset(data, role):
+            def rows(table):
+                if table.empty:
+                    return copy.deepcopy(table)
+                ids = (
+                    table["participant_id"]
+                    if "participant_id" in table
+                    else table.index
+                )
+                return table.loc[pd.Index(ids).isin(data.index)].map(copy.deepcopy)
+
+            summary = dict(
+                analysis_type=self.summary.get("analysis_type", "rest"),
+                subset=role,
+                participants=len(data),
+                source_participants=len(self.data),
+                train_fraction=float(train_fraction),
+                stratify=list(columns),
+                random_state=random_state,
+                datasets=(
+                    {str(k): int(v) for k, v in data.groupby("dataset").size().items()}
+                    if "dataset" in data
+                    else {}
+                ),
+            )
+            return type(self)(
+                data.copy(deep=True),
+                self.feature_names,
+                rows(self.manifest),
+                rows(self.processing),
+                summary,
+                self.output_dir,
+                copy.deepcopy(self.paths),
+                record.subset(self.data, self.feature_names, data.index),
+            )
+
+        return subset(train_data, "train"), subset(test_data, "test")
 
     def load_erp(self, participant_id):
         """Load a participant's saved ERP without repeating processing.

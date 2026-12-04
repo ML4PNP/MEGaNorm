@@ -637,6 +637,49 @@ class NormativeModel:
 
         return adapt_model(self, data, output_dir=output_dir, operation="transfer")
 
+    def diagnostics(self):
+        """Return read-only HBR convergence summaries, one row per response.
+
+        Reports chain/draw counts, maximum parameter R-hat, minimum bulk/tail
+        ESS and divergences. Undefined statistics remain missing. Downloaded
+        bundles retain posterior parameters but omit sampler statistics, so
+        their divergence counts are unavailable rather than zero. This method
+        neither refits nor certifies scientific validity and needs no saved files.
+        """
+        from pcntoolkit import HBR
+        from meganorm.src.normative_modeling import _parameter_diagnostics
+
+        if not self.is_fitted:
+            raise RuntimeError("Fit or load a model before requesting diagnostics.")
+        self._validate_fitted_contract()
+        rows = []
+        for response in self._backend.response_vars:
+            regression = self._backend[response]
+            if not isinstance(regression, HBR):
+                raise ValueError("MCMC diagnostics require a fitted HBR model.")
+            idata = regression.idata
+            summary = _parameter_diagnostics(idata)
+            divergences = pd.NA
+            if "sample_stats" in idata and "diverging" in idata["sample_stats"]:
+                values = idata["sample_stats"]["diverging"].values
+                if not np.isin(values, [0, 1]).all():
+                    raise ValueError("Invalid sampler divergence statistics.")
+                divergences = int(values.sum())
+            rows.append(
+                dict(
+                    response=response,
+                    chains=idata["posterior"].sizes["chain"],
+                    draws=idata["posterior"].sizes["draw"],
+                    r_hat_max=summary.r_hat.max(skipna=False),
+                    ess_bulk_min=summary.ess_bulk.min(skipna=False),
+                    ess_tail_min=summary.ess_tail.min(skipna=False),
+                    divergences=divergences,
+                )
+            )
+        result = pd.DataFrame(rows)
+        result["divergences"] = result["divergences"].astype("Int64")
+        return result
+
     def extend(self, data, *, output_dir, n_synth_samples=None):
         """Extend an HBR reference using local and generated reference observations.
 

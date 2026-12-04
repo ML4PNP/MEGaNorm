@@ -121,6 +121,7 @@ Documentation
    configuration
    erp_quickstart
    model_sharing
+   sharing_acceptance
    meganorm.API
    whats_new
 

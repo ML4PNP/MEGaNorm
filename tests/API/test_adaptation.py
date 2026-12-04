@@ -59,6 +59,13 @@ def assert_roundtrip(child, bundle, evaluation, parent):
     assert restored.recipe == child.recipe == parent.recipe
     assert restored.units == parent.units
     assert restored._fit_provenance is None
+    diagnostics = child.diagnostics()
+    restored_diagnostics = restored.diagnostics()
+    assert restored_diagnostics.divergences.isna().all()
+    pd.testing.assert_frame_equal(
+        diagnostics.drop(columns="divergences"),
+        restored_diagnostics.drop(columns="divergences"),
+    )
     before, after = child.predict(evaluation), restored.predict(evaluation)
     for field in ("predictions", "z_scores"):
         np.testing.assert_allclose(

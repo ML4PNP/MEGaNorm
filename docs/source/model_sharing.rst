@@ -7,6 +7,8 @@ features through Pipeline, and fit a NormativeModel from the resulting
 FeatureDataset. The fitted model retains the processing recipe automatically.
 
 Use the same Dataset, Config, Pipeline and model APIs as :doc:`getting_started`.
+The complete `model-sharing notebook <https://github.com/ML4PNP/MEGaNorm/blob/main/notebooks/model_sharing_tutorial.ipynb>`_
+includes an independent recipient workflow and optional child publication.
 
 Process the reference cohorts
 -----------------------------
@@ -50,7 +52,7 @@ ordinary MEGaNorm model API:
    from pcntoolkit import HBR
 
    model = NormativeModel(
-       estimator=HBR(cores=1, chains=2, draws=500, tune=500),
+       estimator=HBR(cores=1, chains=4, draws=1000, tune=1000),
        covariates=["age"],
        batch_effects=["sex", "site"],
        output_dir="reference_model",
@@ -62,11 +64,23 @@ ordinary MEGaNorm model API:
        train_fraction=0.8,
        random_state=42,
    )
+   print(results.metrics)
+   model.diagnostics()
 
 Keep both objects: ``model`` owns the fitted state and processing recipe;
 ``results`` contains the fit and evaluation outputs. Inspect convergence,
 evaluation metrics and participant roles before using the model scientifically.
 Each sex/site label in the evaluation subset must also occur in training.
+Sampling settings are a starting point, not a convergence guarantee.
+
+``diagnostics()`` returns one row per response with ``chains``, ``draws``,
+``r_hat_max``, ``ess_bulk_min``, ``ess_tail_min`` and ``divergences``. It uses
+the retained HBR posterior without modifying or refitting the model, including
+when ``save_models=False``. Undefined statistics remain missing. Shared bundles
+omit sampler statistics, so a fetched model reports missing divergence counts,
+not zero. The detailed file-based ``model_diagnostics`` helper remains available.
+Review diagnostics alongside model specification, data coverage and held-out
+performance; this summary does not certify scientific validity.
 
 Inspect the captured configuration
 ----------------------------------
@@ -185,9 +199,10 @@ Publish the exported archive, then fetch the reference:
 .. code-block:: python
 
    reference_release = Share.push(bundle, metadata_reviewed=True)
+   download_dir = "downloaded_models"
    loaded_model = Share.fetch(
        "your-account/sensor-meg-reference", version="0.1.0",
-       cache_dir="shared_model_cache",
+       cache_dir=download_dir,
    )
 
 ``Share.push`` accepts a ModelBundle or archive path. It validates a private
@@ -271,13 +286,19 @@ and is not accepted. The cache verifies identity, inventory, size and digest
 before loading the supported model state. Local paths are not part of public
 source receipts.
 
+Choose the download directory with ``cache_dir=`` as above. If omitted, the
+default is ``~/.cache/meganorm/models``. It stores downloaded bundles and exact
+source receipts, not local recordings or predictions. Repeated fetches verify
+and reuse those files. Deleting them requires a new online download before
+offline reuse.
+
 .. code-block:: python
 
    loaded_from_receipt = Share.fetch(
-       reference_release, cache_dir="shared_model_cache",
+       reference_release, cache_dir=download_dir,
    )
    offline_model = Share.fetch(
-       reference_release, cache_dir="shared_model_cache", offline=True,
+       reference_release, cache_dir=download_dir, offline=True,
    )
 
 Offline fetch re-verifies saved receipts and bytes without constructing provider
@@ -384,20 +405,15 @@ legacy schema or model-only archive compatibility layer.
 Adapt the reference model to your local dataset
 -----------------------------------------------
 
-Describe one local reference cohort with Dataset and extract its features using
-the loaded model's Config. Use a separate cohort of different participants from
-the same local site for evaluation. Both tables provide the actual site and sex
-labels and the same age-unit declaration as the reference:
+Describe one local cohort with Dataset, extract its features once using the
+loaded model's Config, then split participants into adaptation and held-out
+test subsets. The participant table provides actual site/sex labels and the
+same age-unit declaration as the reference:
 
 .. code-block:: python
 
    local_dataset = Dataset(
-       name="local_transfer", root="/path/to/local_transfer_meg",
-       demographics="participants.tsv", task="rest", extension=".fif",
-       device="MEGIN", line_freq=50, units={"age": "years"},
-   )
-   evaluation_dataset = Dataset(
-       name="local_evaluation", root="/path/to/local_evaluation_meg",
+       name="local_cohort", root="/path/to/local_meg",
        demographics="participants.tsv", task="rest", extension=".fif",
        device="MEGIN", line_freq=50, units={"age": "years"},
    )
@@ -406,12 +422,20 @@ labels and the same age-unit declaration as the reference:
    ).run(local_dataset)
    print(local_features.processing)
    print(local_features.summary)
+   local_train, local_test = local_features.train_test_split(
+       train_fraction=0.8, stratify=loaded_model.batch_effects, random_state=42,
+   )
+   local_model = loaded_model.transfer(local_train, output_dir="local_model")
+   local_model.diagnostics()
+   predictions = local_model.predict(local_test)
 
-   local_model = loaded_model.transfer(local_features, output_dir="local_model")
-   evaluation_features = Pipeline(
-       config=local_model.config, output_dir="local_evaluation", on_error="continue",
-   ).run(evaluation_dataset)
-   predictions = local_model.predict(evaluation_features)
+The split preserves verified feature values, Config, units and provenance;
+it does not learn transformations or rewrite extraction files. The two subsets
+have disjoint participants. Joint batch-label strata must be large enough for
+the requested fraction, and test categories must occur in training. Inadequate
+strata or previously edited features raise errors. Resolve repeated recordings
+of the same known participant before using this alpha splitter. Keep test
+participants out of fitting and model-setting decisions. See :doc:`pipeline_provenance`.
 
 ``transfer`` uses information from the reference posterior as informative priors
 for a new local fit. It preserves the reference processing recipe, input/output
@@ -425,8 +449,8 @@ All modeled responses are retained. Missing, edited or nonfinite model inputs
 are rejected, even if the original fit used ``missing="drop"``. Use a new output
 directory outside the parent model and input directories. The local analysis
 summary distinguishes observed participants from generated samples, and the
-participant CSV contains only real local participants. Native fit diagnostics
-are in-sample; evaluate independently through ``predict``.
+participant CSV contains only real local participants. Native fit metrics
+are in-sample; evaluate held-out participants through ``predict``.
 
 Alternatively, extend the reference
 -----------------------------------
@@ -434,9 +458,10 @@ Alternatively, extend the reference
 .. code-block:: python
 
    extended_model = loaded_model.extend(
-       local_features, output_dir="extended_model",
+       local_train, output_dir="extended_model",
    )
-   extended_predictions = extended_model.predict(evaluation_features)
+   extended_model.diagnostics()
+   extended_predictions = extended_model.predict(local_test)
 
 ``extend`` combines local observations with samples generated by the reference
 model, then refits the native model, scalers and bases. The scientific processing
@@ -472,8 +497,8 @@ Share a child and retain its direct parent
        metadata=local_metadata, metadata_reviewed=True,
    )
    local_release = Share.push(local_bundle, metadata_reviewed=True)
-   restored_local_model = Share.fetch(local_release)
-   restored_predictions = restored_local_model.predict(evaluation_features)
+   restored_local_model = Share.fetch(local_release, cache_dir=download_dir)
+   restored_predictions = restored_local_model.predict(local_test)
    print(restored_local_model.manifest.lineage)
 
 A child bundle records the operation, immediate parent ID/version and exact

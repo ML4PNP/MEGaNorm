@@ -110,6 +110,48 @@ def test_repeated_and_loaded_export_are_identical(shared_fit, tmp_path):
     assert first.bundle_sha256 == second.bundle_sha256 == bundle.bundle_sha256
 
 
+def test_diagnostics_use_available_posterior_without_changing_shared_state(shared_fit):
+    from meganorm.sharing.pcn_adapter import fitted_state_digest
+    from meganorm.src.normative_modeling import _parameter_diagnostics
+
+    model, bundle, _ = shared_fit
+    if type(model.estimator) is BLR:
+        with pytest.raises(ValueError, match="HBR"):
+            model.diagnostics()
+        unfitted = copy.deepcopy(model)
+        unfitted._fitted = False
+        with pytest.raises(RuntimeError, match="Fit or load"):
+            unfitted.diagnostics()
+        return
+    before = fitted_state_digest(model._backend)
+    actual = model.diagnostics()
+    assert list(actual.response) == list(model._backend.response_vars)
+    for row in actual.itertuples():
+        idata = model._backend[row.response].idata
+        expected = _parameter_diagnostics(idata)
+        assert row.chains == 2 and row.draws == 20
+        np.testing.assert_allclose(
+            row.r_hat_max, expected.r_hat.max(skipna=False), equal_nan=True
+        )
+        assert row.divergences == int(idata["sample_stats"]["diverging"].sum())
+    assert fitted_state_digest(model._backend) == before
+    loaded = Share.load(bundle)
+    after = loaded.diagnostics()
+    assert after.divergences.isna().all()
+    pd.testing.assert_frame_equal(
+        actual.drop(columns="divergences"), after.drop(columns="divergences")
+    )
+
+
+@pytest.mark.parametrize("shared_fit", ["hbr"], indirect=True)
+def test_diagnostics_report_undefined_single_chain_rhat(shared_fit):
+    model = copy.deepcopy(shared_fit[0])
+    for response in model._backend.response_vars:
+        model._backend[response].idata = model._backend[response].idata.isel(chain=[0])
+    result = model.diagnostics()
+    assert result.chains.eq(1).all() and result.r_hat_max.isna().all()
+
+
 @pytest.mark.parametrize("shared_fit", ["blr"], indirect=True)
 def test_export_checks_provenance_review_and_fitted_contract(shared_fit, tmp_path):
     model, _, _ = shared_fit

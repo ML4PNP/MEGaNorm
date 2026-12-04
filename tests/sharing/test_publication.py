@@ -558,11 +558,16 @@ def test_fetched_model_runs_pipeline_adapts_and_publishes_a_self_contained_child
     local = Pipeline(
         config=loaded.config, output_dir=tmp_path / "local_features", progress=False
     ).run(dataset(tmp_path, "local", site="site_c", offset=100))
+    local_train, evaluation = local.train_test_split(
+        train_fraction=0.75,
+        stratify=loaded.batch_effects,
+    )
     settings = {"n_synth_samples": 48} if operation == "extend" else {}
-    child = getattr(loaded, operation)(local, output_dir=tmp_path / "child", **settings)
-    evaluation = Pipeline(
-        config=child.config, output_dir=tmp_path / "evaluation_features", progress=False
-    ).run(dataset(tmp_path, "evaluation", site="site_c", offset=200))
+    child = getattr(loaded, operation)(
+        local_train, output_dir=tmp_path / "child", **settings
+    )
+    assert child._fit_provenance.training is local_train._provenance
+    assert not local_train._provenance.overlaps(evaluation._provenance)
     expected = child.predict(evaluation)
     child_bundle = Share.export(
         child,
