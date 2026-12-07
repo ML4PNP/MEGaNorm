@@ -685,3 +685,41 @@ def test_detached_partial_result_and_selective_rerun(setup_run, monkeypatch):
     pd.testing.assert_frame_equal(recovered.data, run.collect().data)
     assert executor.submit(pipe, cohorts) == run
     assert len(scheduler.jobs) == 5
+
+
+def test_status_display_and_log_locations(setup_run, monkeypatch):
+    from meganorm.API._detached import coordinate
+
+    scheduler, cohorts, pipe = setup_run
+    requests = []
+
+    def cluster(argv, **kwargs):
+        if argv[0] == "sbatch":
+            requests.append(argv)
+            if "meganorm.API._detached" in kwargs["input"]:
+                return SimpleNamespace(returncode=0, stdout="9001", stderr="")
+        return scheduler.command(argv, **kwargs)
+
+    monkeypatch.setattr(executors, "_command", cluster)
+    run = SlurmExecutor().submit(pipe, cohorts)
+    coordinate(run.directory)
+    status = run.status()
+    assert status["datasets"]["one"]["completed"] == 2
+    for display in (str(status), status._repr_html_()):
+        assert all(
+            word in display for word in ("COMPLETED", "9001", "one", "two", "Total")
+        )
+        assert str(pipe.output_dir) not in display
+    assert run.log_dir == pipe.output_dir / "logs" / run.directory.name
+    assert f"--error={run.log_dir}/coordinator.err" in requests[0]
+    for argv in requests[1:]:
+        log = Path(next(a.split("=", 1)[1] for a in argv if a.startswith("--error=")))
+        attempt = Path(
+            next(a.split("=", 1)[1] for a in argv if a.startswith("--chdir="))
+        )
+        assert log.is_relative_to(run.log_dir) and log.parent.is_dir()
+        assert (attempt / "stderr.log").resolve() == log
+    assert all(
+        Path(path).is_relative_to(run.log_dir)
+        for path in run.collect().processing.scheduler_log
+    )

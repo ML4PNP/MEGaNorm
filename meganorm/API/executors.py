@@ -16,6 +16,7 @@ import subprocess
 import sys
 import time as clock
 from uuid import uuid4
+from urllib.parse import quote
 
 from ._processing import WorkerFailure
 from ._worker import prepare_task, read_attempt, _write_json
@@ -191,7 +192,8 @@ def _query(argv):
 class _SlurmRun(Executor):
     """One coordinator under the output-directory lock."""
 
-    def __init__(self, resources, directory, recovering):
+    def __init__(self, resources, directory, recovering, *, log_dir=None):
+        self.log_dir = log_dir
         self.progress_observer = None
         self.submission_guard = nullcontext
         self.deferred = set()
@@ -232,6 +234,34 @@ class _SlurmRun(Executor):
         with self.submission_guard():
             self._submit(info, config_path)
 
+    def _attempt_logs(self, task, key, number):
+        if self.log_dir is None:
+            return task.parent
+
+        def component(label):
+            encoded = quote(label, safe="")
+            if len(encoded) > 160:
+                return encoded[:96] + "-" + hashlib.sha256(label.encode()).hexdigest()
+            return encoded
+
+        self.log_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        directory = (
+            self.log_dir
+            / ("dataset-" + component(key[0]))
+            / ("participant-" + component(key[1]))
+            / f"attempt-{number}"
+        )
+        # A coordinator can stop after preparing a task and before recording its number.
+        directory.mkdir(parents=True, exist_ok=True)
+        for name in ("stdout.log", "stderr.log", "error.log"):
+            (task.parent / name).symlink_to(directory / name)
+        summary = task.parent / "Features" / "Saved_outputs" / "log_summary"
+        summary.mkdir(parents=True)
+        (summary / f"subject_{key[1]}_report.log").symlink_to(
+            directory / "processing.log"
+        )
+        return directory
+
     def _submit(self, info, config_path):
         key = (info["dataset"], info["participant_id"])
         self.original_jobs.discard(key)
@@ -239,10 +269,12 @@ class _SlurmRun(Executor):
         number = self.jobs.get(key, {}).get("number", 0) + 1
         group = hashlib.sha256(json.dumps(key).encode()).hexdigest()
         task = prepare_task(self.directory / group, info, config_path=config_path)
+        logs = self._attempt_logs(task, key, number)
         self.tasks[key] = task
         resources = self.resources
         self.jobs[key] = dict(
             key=key,
+            scheduler_log=str(logs / "stderr.log"),
             number=number,
             resources=asdict(resources),
             started=clock.strftime("%Y-%m-%dT%H:%M:%S"),
@@ -250,7 +282,7 @@ class _SlurmRun(Executor):
         )
         self.save(key, state="SUBMITTING")
         name = "mgn-" + task.parent.name
-        log_dir = str(task.parent).replace("%", "%%")
+        log_dir = str(logs).replace("%", "%%")
         argv = [
             "sbatch",
             "--parsable",
@@ -427,7 +459,9 @@ class _SlurmRun(Executor):
             job_id=job["id"],
             attempt=job["number"],
             scheduler_state=job["state"],
-            scheduler_log=str(self.tasks[key].with_name("stderr.log")),
+            scheduler_log=job.get(
+                "scheduler_log", str(self.tasks[key].with_name("stderr.log"))
+            ),
         )
 
     def needs_submission(self, key):

@@ -3,6 +3,7 @@
 from collections import Counter
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
+from html import escape
 import hashlib
 import json
 import os
@@ -123,6 +124,9 @@ def handoff(pipeline, executor, pointer, state, coordinator_time):
     handle = DetachedRun(directory)
     name = "mgn-c-" + directory.name
     submission = dict(name=name, started=time.strftime("%Y-%m-%dT%H:%M:%S"), id=None)
+    logs = pipeline.output_dir / "logs" / state["run"]
+    logs.mkdir(mode=0o700, parents=True)
+    submission["log_dir"] = str(logs)
     state["detached"] = True
     _Progress(directory, state, {})
     _write_json(
@@ -139,7 +143,7 @@ def handoff(pipeline, executor, pointer, state, coordinator_time):
     with _gate(directory):
         _write_json(directory / "coordinator.json", submission)
         _write_json(pointer, state)
-        path = str(directory).replace("%", "%%")
+        path = str(logs).replace("%", "%%")
         argv = [
             "sbatch",
             "--parsable",
@@ -242,6 +246,53 @@ def _load_result(directory, digest):
         {k: Path(v) for k, v in payload["paths"].items()},
         _Provenance(**{k: _tuples(v) for k, v in record.items()}),
     )
+
+
+class _RunStatus(dict):
+    """Keep the mapping API and display per-cohort job counts in notebooks."""
+
+    def _table(self):
+        counts = (
+            pd.DataFrame.from_dict(self["datasets"], orient="index")
+            .fillna(0)
+            .astype(int)
+        )
+        # Keep useful outcome columns consistently visible, including zero failures.
+        usual = [
+            "not_submitted",
+            "submitting",
+            "submitted",
+            "pending",
+            "running",
+            "completed",
+            "failed",
+        ]
+        columns = [
+            c
+            for c in usual
+            if c in ("pending", "running", "completed", "failed")
+            or (c in counts and counts[c].any())
+        ]
+        columns.extend(c for c in counts if c not in usual and counts[c].any())
+        counts = counts.reindex(columns=columns, fill_value=0)
+        counts["total"] = counts.sum(axis=1)
+        totals = counts.sum().to_frame().T
+        totals.index = ["Total"]
+        table = pd.concat([counts, totals])
+        table.index.name = "Dataset"
+        return table.rename(columns=lambda c: c.replace("_", " ").title())
+
+    def _heading(self):
+        heading = f"SLURM coordinator {self['coordinator_job_id'] or '(awaiting confirmation)'} · {self['state']}"
+        if self.get("reason"):
+            heading += f" — {self['reason']}"
+        return heading
+
+    def __str__(self):
+        return self._heading() + "\n" + self._table().to_string()
+
+    def _repr_html_(self):
+        return f"<p>{escape(self._heading())}</p>" + self._table().to_html()
 
 
 @dataclass(frozen=True)
@@ -354,19 +405,32 @@ class DetachedRun:
                 f"Detached coordinator is {phase}. Use open_run().collect() or cancel()."
             )
 
+    @property
+    def log_dir(self):
+        """Directory containing the coordinator logs for this run."""
+        return Path(
+            _read(self.directory / "coordinator.json").get("log_dir", self.directory)
+        )
+
     def status(self):
         """Return coordinator state, last recorded participant counts and log paths."""
         counts = _read(self.directory / "progress.json")
         status = self._state()
         job = _read(self.directory / "coordinator.json")
-        return {
+        logs = Path(job.get("log_dir", self.directory))
+        pattern = (
+            "dataset-*/participant-*/attempt-*/stderr.log"
+            if "log_dir" in job
+            else "*/*/stderr.log"
+        )
+        return _RunStatus(
             **status,
-            "coordinator_job_id": job["id"],
-            "datasets": counts,
-            "stdout": self.directory / "coordinator.out",
-            "stderr": self.directory / "coordinator.err",
-            "participant_logs": str(self.directory / "*/*/stderr.log"),
-        }
+            coordinator_job_id=job["id"],
+            datasets=counts,
+            stdout=logs / "coordinator.out",
+            stderr=logs / "coordinator.err",
+            participant_logs=str(logs / pattern),
+        )
 
     def publish(self, result):
         # JSON preserves identifiers, doubles and scientific provenance without executable serialization.
@@ -406,7 +470,7 @@ class DetachedRun:
                 return _load_result(self.directory, status["result_sha256"])
             if status["state"] in {"FAILED", "CANCELLED"}:
                 raise CoordinationError(
-                    f"{status.get('reason', status['state'])} See {self.directory / 'coordinator.err'}"
+                    f"{status.get('reason', status['state'])} See {self.log_dir / 'coordinator.err'}"
                 )
             time.sleep(executors._POLL)
 

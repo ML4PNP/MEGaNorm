@@ -229,6 +229,7 @@ def run_slurm(
             run=uuid4().hex,
             complete=False,
             resume_unsubmitted=True,
+            centralized_logs=True,
             cohorts=cohorts,
             recipe=recipe,
             config=pipeline.config.model_dump(mode="json"),
@@ -264,7 +265,12 @@ def _dispatch(pipeline, executor, datasets, manifests, pointer, state, recoverin
     from .pipeline import _FeatureSchemaError, _PipelineCompatibilityError
 
     directory = pointer.parent / state["run"]
-    session = _SlurmRun(executor, directory, recovering)
+    logs = (
+        pipeline.output_dir / "logs" / state["run"]
+        if state.get("centralized_logs")
+        else None
+    )
+    session = _SlurmRun(executor, directory, recovering, log_dir=logs)
     if state.get("detached"):
         from ._detached import DetachedRun, _Progress
 

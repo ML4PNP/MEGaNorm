@@ -87,8 +87,12 @@ In a fresh kernel, supply just the output directory:
    print(run.status())
    features = run.collect()
 
-Status includes the coordinator job ID, per-dataset counts from the most recent
-checkpoint, and log locations. A completed coordinator can have participant
+In a notebook, ``run.status()`` displays the coordinator job ID and state above
+a table of per-dataset counts and totals. ``print(run.status())`` gives a text
+table. Use ``run.log_dir`` to find the logs. New runs keep coordinator output
+and participant logs under ``<output_dir>/logs/<run-id>/``, with separate
+dataset, participant and attempt folders. Existing runs use their original
+log locations. A completed coordinator can have participant
 failures. Inspect ``features.processing`` for individual outcomes.
 Interrupting ``collect()`` stops the wait and you can collect again later.
 Use ``run.cancel()`` to stop further submissions and request cancellation of
