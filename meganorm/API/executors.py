@@ -17,13 +17,13 @@ class Executor(ABC):
         worker: Callable,
         config_path: Path,
         temp_dir: Path,
-    ) -> AbstractContextManager[Callable[[dict], None]]:
+    ) -> AbstractContextManager[Callable[[dict], Path | None]]:
         """Provide a callable that waits for a given manifest record's result.
 
         Each record identifies one participant and its prepared inputs. Invoke
         the worker with that record, participant_id, config_path and temp_dir.
-        The callable returns once the worker's files are ready, or raises its
-        exception. The pipeline requests results in manifest order. Backends
+        The callable returns None for files in temp_dir or an isolated
+        attempt's absolute task path for validation and publication. The pipeline requests results in manifest order. Backends
         may run workers concurrently and must clean up outstanding work when
         the context exits early.
         """

@@ -95,3 +95,12 @@ def process_erp_participant(info, *, participant_id, config, output_root):
         output_root=output_root,
         line_freq=info.get("line_freq"),
     )
+
+
+class WorkerFailure(RuntimeError):
+    """A participant attempt recorded a processing error."""
+
+    def __init__(self, result, log_path):
+        self.error_type = result["error_type"]
+        self.log_path = log_path
+        super().__init__(result["error_message"])

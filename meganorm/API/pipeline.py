@@ -14,7 +14,7 @@ from meganorm.utils.parallel import collect_results
 from .executors import Executor, _SerialExecutor
 from .datasets import Dataset, _path
 from ._metadata import attach_metadata
-from ._processing import process_participant, process_erp_participant
+from ._processing import WorkerFailure, process_participant, process_erp_participant
 from .results import FeatureDataset
 from ._reporting import serialize_manifest, processing_row, build_run_report
 from ._provenance import (
@@ -503,7 +503,11 @@ class Pipeline:
                                 len(rows),
                                 len(manifest),
                             )
-                        result_for(info)
+                        attempt = result_for(info)
+                        if attempt is not None:
+                            from ._worker import read_attempt, publish_attempt
+
+                            path = read_attempt(attempt, info)
                         header = pd.read_csv(path, nrows=0)
                         id_column = header.columns[0]
                         frame = pd.read_csv(path, dtype={id_column: str}).set_index(
@@ -530,13 +534,21 @@ class Pipeline:
                             )
                         if self._contract is not None:
                             self._contract.validate_features(frame, names)
+                        if attempt is not None:
+                            publish_attempt(attempt, path, temp)
                         feature_names = names
                         row["status"] = "success"
                         successful[participant] = info
                     except Exception as error:
+                        if isinstance(error, WorkerFailure):
+                            row["log_path"] = str(error.log_path)
                         row.update(
                             status="failed",
-                            error_type=type(error).__name__,
+                            error_type=(
+                                error.error_type
+                                if isinstance(error, WorkerFailure)
+                                else type(error).__name__
+                            ),
                             error_message=str(error),
                         )
                         if self.on_error == "raise" or isinstance(
