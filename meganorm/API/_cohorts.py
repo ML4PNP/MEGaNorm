@@ -62,6 +62,7 @@ def run_cohorts(pipeline, datasets, *, executor=None, captured=None):
 
 def _collect_cohorts(pipeline, datasets, manifests, snapshot, root, executor, is_erp):
     from .pipeline import Pipeline, _NoUsableParticipants, _FeatureSchemaError
+    from ._slurm_run import queue_cohorts
 
     config = snapshot.config
     config._pipeline_contract = pipeline._contract
@@ -143,6 +144,7 @@ def _collect_cohorts(pipeline, datasets, manifests, snapshot, root, executor, is
         pipeline._last_report = (processing, summary, manifest, paths.copy(), root)
         return processing, summary, manifest
 
+    queue_cohorts(executor, manifests, paths["config"])
     for position, dataset in enumerate(datasets):
         runner = Pipeline(
             config=config.model_copy(deep=True),

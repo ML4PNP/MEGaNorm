@@ -1,7 +1,8 @@
 """Reconstruct a SLURM run from captured cohort inputs and isolated attempts."""
 
+from collections import deque
 from contextlib import contextmanager, nullcontext
-from dataclasses import asdict
+from dataclasses import asdict, replace
 import json
 import os
 from pathlib import Path
@@ -10,9 +11,8 @@ from uuid import uuid4
 import pandas as pd
 
 from .datasets import Dataset
-from .slurm import SlurmExecutor, _SlurmRun, CoordinationError, SubmissionQuota
+from .executors import SlurmExecutor, _SlurmRun, CoordinationError, SubmissionQuota
 from ._worker import _digest, _write_json, read_attempt
-from ._processing import WorkerFailure
 
 
 @contextmanager
@@ -155,7 +155,11 @@ def run_slurm(pipeline, datasets=None, executor=None):
             raise ValueError(
                 "Scientific configuration or model contract differs from the original run."
             )
-        executor = SlurmExecutor(**state["resources"]) if executor is None else executor
+        resources = {"dataset_wise": True, **state["resources"]}
+        if executor is None:
+            executor = SlurmExecutor(**resources)
+        elif isinstance(executor, SlurmExecutor):
+            executor = replace(executor, dataset_wise=resources["dataset_wise"])
         datasets = [Dataset(**cohort["dataset"]) for cohort in state["cohorts"]]
         manifests = [_manifest(cohort["records"]) for cohort in state["cohorts"]]
     else:
@@ -194,6 +198,7 @@ def run_slurm(pipeline, datasets=None, executor=None):
             root=str(root),
             run=uuid4().hex,
             complete=False,
+            resume_unsubmitted=True,
             cohorts=cohorts,
             recipe=recipe,
             config=pipeline.config.model_dump(mode="json"),
@@ -214,21 +219,19 @@ def _dispatch(pipeline, executor, datasets, manifests, pointer, state, recoverin
     session = _SlurmRun(executor, directory, recovering)
     if recovering:
         session.deferred = {tuple(key) for key in state.get("deferred", [])}
-        session.reconcile()
+        session.resume_unsubmitted = state.get("resume_unsubmitted", False)
+        session.reconcile_intents()
+        session.poll()
         for key, job in session.jobs.items():
-            info = {"dataset": key[0], "participant_id": key[1]}
             if job.get("validated"):
-                read_attempt(session.tasks[key], info)
-            elif job["state"] == "COMPLETED" and "validated" not in job:
-                # The previous coordinator may have stopped before collection.
-                try:
-                    read_attempt(session.tasks[key], info)
-                except (OSError, ValueError, KeyError, WorkerFailure):
-                    session.outcome(info, False)
+                read_attempt(
+                    session.tasks[key], {"dataset": key[0], "participant_id": key[1]}
+                )
     else:
         session.initial_state = state
     try:
-        result = pipeline._run_datasets(datasets, session, manifests)
+        with session.manage_jobs():
+            result = pipeline._run_datasets(datasets, session, manifests)
     except SubmissionQuota:
         if not recovering:
             state["deferred"] = [
@@ -243,9 +246,35 @@ def _dispatch(pipeline, executor, datasets, manifests, pointer, state, recoverin
         state["fatal"] = str(error)
         _write_json(pointer, state)
         raise
+    except CoordinationError:
+        raise
+    except Exception:
+        if pipeline.on_error == "raise" and directory.is_dir():
+            state["resume_unsubmitted"] = False
+            state.pop("deferred", None)
+            _write_json(pointer, state)
+        raise
     state["complete"] = bool(
         result.processing.status.eq("success").all()
         and len(result.processing) == sum(map(len, manifests))
     )
     _write_json(pointer, state)
     return result
+
+
+def queue_cohorts(session, manifests, config_path):
+    """Offer preflighted participants across cohorts in round-robin order."""
+    if not isinstance(session, _SlurmRun) or session.resources.dataset_wise:
+        return
+    groups = deque(iter(frame.to_dict("records")) for frame in manifests)
+
+    def interleaved():
+        while groups:
+            group = groups.popleft()
+            record = next(group, None)
+            if record is not None:
+                yield record
+                groups.append(group)
+
+    session.enqueue(interleaved(), config_path)
+    session.shared_queue = True

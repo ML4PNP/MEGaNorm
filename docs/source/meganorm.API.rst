@@ -27,7 +27,15 @@ during each synchronous call.
    pipeline = Pipeline(config=config, output_dir=output_dir)
    features = pipeline.run(datasets, executor=executor)
 
-SLURM schedules one job per participant within the current cohort. Sensor-space
+After preflight for every dataset, the executor offers one participant from each
+cohort in turn to a shared submission window. SLURM schedules the accepted jobs.
+A slow first cohort can still be running when later cohorts start. Results
+retain dataset input order and participant manifest order. Set
+``dataset_wise=True`` on the executor to finish and collect each cohort before
+submitting the next. Recovery reuses the original scheduling mode, including
+dataset-wise scheduling for runs created before this option was available.
+
+Sensor-space
 resting-state extraction is supported. A node failure, boot failure or
 preemption can trigger up to ``max_retries`` additional submissions per
 participant (default zero). After other failures, inspect ``processing.csv``

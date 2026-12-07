@@ -7,8 +7,7 @@ from meganorm.utils.erp import (
     ERPMontageSettings,
 )
 from .datasets import Dataset
-from .executors import Executor
-from .slurm import SlurmExecutor
+from .executors import Executor, SlurmExecutor
 from .pipeline import Pipeline
 from .modeling import NormativeModel
 from .results import FeatureDataset, NormativeResults

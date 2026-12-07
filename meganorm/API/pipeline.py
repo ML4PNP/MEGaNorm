@@ -218,7 +218,7 @@ class Pipeline:
         return counts
 
     def _prepare_outputs(self, datasets, manifest, executor):
-        from .slurm import _SlurmRun
+        from .executors import _SlurmRun
 
         if isinstance(executor, _SlurmRun) and executor.recovering:
             return
@@ -326,7 +326,7 @@ class Pipeline:
             raise ValueError("Dataset names must be unique.")
         datasets = copy.deepcopy(datasets)
         from ._slurm_run import run_slurm
-        from .slurm import SlurmExecutor
+        from .executors import SlurmExecutor
 
         if isinstance(executor, SlurmExecutor):
             return run_slurm(self, datasets, executor)
@@ -487,7 +487,7 @@ class Pipeline:
         rows = []
         successful = {}
         feature_names = None
-        from .slurm import CoordinationError, _SlurmRun, Unattempted
+        from .executors import CoordinationError, _SlurmRun, Unattempted
 
         processing_columns = [
             "dataset",
