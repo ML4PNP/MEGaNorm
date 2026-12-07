@@ -762,7 +762,11 @@ def test_merge_datasets_with_glob_uses_documented_defaults(tmp_path):
     recording = subject_dir / "task-rest_raw.fif"
     recording.touch()
 
-    result = merge_datasets_with_glob(
+    derived = base / "derivatives" / "sub-01"
+    derived.mkdir(parents=True)
+    (derived / recording.name).touch()
+
+    subjects = merge_datasets_with_glob(
         {
             "dataset-a": {
                 "base_dir": str(base),
@@ -770,7 +774,9 @@ def test_merge_datasets_with_glob_uses_documented_defaults(tmp_path):
                 "ending": "raw.fif",
             }
         }
-    )["sub-01"]
+    )
+    assert set(subjects) == {"sub-01"}
+    result = subjects["sub-01"]
 
     assert serialized_paths(result["rest_record"]) == [recording]
     assert result["line_freq"] == "50"

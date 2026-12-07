@@ -4,7 +4,7 @@ from pathlib import Path
 import glob
 from collections.abc import Mapping
 import pandas as pd
-from meganorm.utils.IO import merge_datasets_with_glob
+from meganorm.utils.IO import _participant_directories, merge_datasets_with_glob
 from meganorm.utils.erp import ERPEventSpec, ERPMontageSettings
 
 _PATH_OPTIONS = {
@@ -208,14 +208,13 @@ class Dataset:
         if not self.root.is_dir():
             raise FileNotFoundError(f"Dataset root does not exist: {self.root}")
         # Validate literal separators before the legacy helper encodes candidates.
-        for folder in self.root.iterdir():
-            if folder.is_dir():
-                _path(folder)
-                for recording in glob.glob(
-                    str(folder / "**" / f"*{self.task}*{self.extension}"),
-                    recursive=True,
-                ):
-                    _path(recording)
+        for folder in _participant_directories(self.root):
+            _path(folder)
+            for recording in glob.glob(
+                str(folder / "**" / f"*{self.task}*{self.extension}"),
+                recursive=True,
+            ):
+                _path(recording)
         subjects = merge_datasets_with_glob({self.name: self._settings()})
         if not subjects:
             raise ValueError(

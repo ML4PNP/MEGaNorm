@@ -1230,6 +1230,14 @@ def merge_fidp_demo(
     return data
 
 
+def _participant_directories(root):
+    """List candidate participant folders, skipping top-level BIDS derivatives."""
+    return sorted(
+        folder for folder in Path(root).iterdir()
+        if folder.name != "derivatives" and folder.is_dir()
+    )
+
+
 def merge_datasets_with_glob(datasets):
     """
     Merges file paths across multiple datasets using glob pattern matching.
@@ -1303,11 +1311,8 @@ def merge_datasets_with_glob(datasets):
             "demographic_path", os.path.join(base_dir, "participants_bids.tsv")
         )
 
-        dirs = sorted(
-            d for d in os.listdir(base_dir) if os.path.isdir(os.path.join(base_dir, d))
-        )
-
-        for subj in dirs:
+        for folder in _participant_directories(base_dir):
+            subj = folder.name
 
             # resting state data
             rs_record_paths = sorted(
