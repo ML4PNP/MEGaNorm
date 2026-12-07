@@ -8,6 +8,7 @@ from meganorm.utils.erp import (
 )
 from .datasets import Dataset
 from .executors import Executor
+from .slurm import SlurmExecutor
 from .pipeline import Pipeline
 from .modeling import NormativeModel
 from .results import FeatureDataset, NormativeResults
@@ -24,6 +25,7 @@ __all__ = [
     "ERPMontageSettings",
     "Dataset",
     "Executor",
+    "SlurmExecutor",
     "Pipeline",
     "NormativeModel",
     "FeatureDataset",

@@ -64,7 +64,11 @@ def build_run_report(
     is_erp = analysis_type == "erp"
     if is_erp:
         summary["analysis_type"] = "erp"
-    summary.update(discovered=discovered, attempted=len(rows), succeeded=succeeded)
+    summary.update(
+        discovered=discovered,
+        attempted=sum(row["status"] != "not_started" for row in rows),
+        succeeded=succeeded,
+    )
     if is_erp:
         summary["partial"] = sum(r["status"] == "partial" for r in rows)
     summary.update(

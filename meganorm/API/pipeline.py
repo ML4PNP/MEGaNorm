@@ -217,6 +217,26 @@ class Pipeline:
 
         return counts
 
+    def _prepare_outputs(self, datasets, manifest, executor):
+        from .slurm import _SlurmRun
+
+        if isinstance(executor, _SlurmRun) and executor.recovering:
+            return
+        self._reset_outputs(datasets, manifest)
+        if isinstance(executor, _SlurmRun):
+            if executor.initial_state is not None:
+                from ._worker import _write_json
+
+                executor.directory.mkdir(parents=True)
+                _write_json(
+                    executor.directory.parent / "current.json", executor.initial_state
+                )
+                executor.initial_state = None
+        else:
+            (self.output_dir / ".meganorm-slurm" / "current.json").unlink(
+                missing_ok=True
+            )
+
     def _reset_outputs(self, datasets, manifest):
         """Remove this pipeline's previous outputs without following symlinks."""
         existing = [
@@ -305,11 +325,32 @@ class Pipeline:
         if len({d.name for d in datasets}) != len(datasets):
             raise ValueError("Dataset names must be unique.")
         datasets = copy.deepcopy(datasets)
+        from ._slurm_run import run_slurm
+        from .slurm import SlurmExecutor
+
+        if isinstance(executor, SlurmExecutor):
+            return run_slurm(self, datasets, executor)
+        return self._run_datasets(datasets, executor)
+
+    def rerun(self, *, executor=None) -> FeatureDataset:
+        """Recover a recorded SLURM run, giving failed participants one new attempt."""
+        from ._slurm_run import output_lock, run_slurm
+
+        self.config = self.config._validated_copy()
+        self.config._pipeline_contract = self._contract
+        if not (self.output_dir / ".meganorm-slurm/current.json").is_file():
+            raise ValueError(f"No recorded SLURM run in {self.output_dir}.")
+        with output_lock(self.output_dir):
+            return run_slurm(self, executor=executor)
+
+    def _run_datasets(self, datasets, executor, manifests=None):
         if len(datasets) > 1:
             from ._cohorts import run_cohorts
 
             try:
-                result = run_cohorts(self, datasets, executor=executor)
+                result = run_cohorts(
+                    self, datasets, executor=executor, captured=manifests
+                )
                 if self._contract is not None:
                     self._contract.validate_result(result)
                 return result
@@ -317,7 +358,7 @@ class Pipeline:
                 if self._contract is not None:
                     self._reject_report(error)
                 raise
-        manifest = pd.concat([d.discover() for d in datasets], ignore_index=True)
+        manifest = manifests[0] if manifests is not None else datasets[0].discover()
         return self._run_single(datasets, manifest, executor=executor)
 
     def _snapshot(self, datasets, manifest):
@@ -427,7 +468,13 @@ class Pipeline:
             return result
         counts = self._preflight(datasets, manifest)
         snapshot = self._snapshot(datasets, manifest)
-        self._reset_outputs(datasets, manifest)
+        from ._slurm_run import extraction_lock
+
+        with extraction_lock(self.output_dir, executor):
+            return self._extract_rest(datasets, manifest, executor, counts, snapshot)
+
+    def _extract_rest(self, datasets, manifest, executor, counts, snapshot):
+        self._prepare_outputs(datasets, manifest, executor)
         root = self.output_dir
         temp = root / "Features" / "temp"
         temp.mkdir(parents=True, exist_ok=True)
@@ -440,6 +487,8 @@ class Pipeline:
         rows = []
         successful = {}
         feature_names = None
+        from .slurm import CoordinationError, _SlurmRun, Unattempted
+
         processing_columns = [
             "dataset",
             "status",
@@ -448,6 +497,13 @@ class Pipeline:
             "feature_path",
             "log_path",
         ]
+        if isinstance(executor, _SlurmRun):
+            processing_columns += [
+                "job_id",
+                "attempt",
+                "scheduler_state",
+                "scheduler_log",
+            ]
         paths = {
             "config": config_path,
             "manifest": root / "manifest.csv",
@@ -535,15 +591,38 @@ class Pipeline:
                         if self._contract is not None:
                             self._contract.validate_features(frame, names)
                         if attempt is not None:
-                            publish_attempt(attempt, path, temp)
+                            try:
+                                publish_attempt(attempt, path, temp)
+                            except OSError as error:
+                                if isinstance(backend, _SlurmRun):
+                                    raise CoordinationError(
+                                        f"Could not publish attempt {attempt}; rerun to finish publication."
+                                    ) from error
+                                raise
                         feature_names = names
                         row["status"] = "success"
                         successful[participant] = info
+                        if isinstance(backend, _SlurmRun):
+                            backend.outcome(info, True)
                     except Exception as error:
+                        if isinstance(error, CoordinationError):
+                            raise
+                        if isinstance(backend, _SlurmRun):
+                            if backend.jobs.get((info["dataset"], participant), {}).get(
+                                "validated"
+                            ):
+                                raise CoordinationError(
+                                    "Previously accepted participant output failed validation."
+                                ) from error
+                            backend.outcome(info, False)
                         if isinstance(error, WorkerFailure):
                             row["log_path"] = str(error.log_path)
                         row.update(
-                            status="failed",
+                            status=(
+                                "not_started"
+                                if isinstance(error, Unattempted)
+                                else "failed"
+                            ),
                             error_type=(
                                 error.error_type
                                 if isinstance(error, WorkerFailure)
@@ -551,11 +630,23 @@ class Pipeline:
                             ),
                             error_message=str(error),
                         )
-                        if self.on_error == "raise" or isinstance(
+                        if (
+                            isinstance(error, WorkerFailure)
+                            and error.error_type == "CANCELLED"
+                        ):
+                            row["status"] = "cancelled"
+                        skipped = (
+                            row["status"] in {"not_started", "cancelled"}
+                            and isinstance(backend, _SlurmRun)
+                            and backend.recovering
+                        )
+                        if (self.on_error == "raise" and not skipped) or isinstance(
                             error, (_FeatureSchemaError, _PipelineCompatibilityError)
                         ):
                             raise
                     finally:
+                        if isinstance(backend, _SlurmRun):
+                            row.update(backend.diagnostics(info))
                         report()
             if not successful:
                 raise _NoUsableParticipants(

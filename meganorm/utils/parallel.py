@@ -201,6 +201,29 @@ def sbatchfile(
     return job_path
 
 
+_FAILED_STATES = {
+    "BOOT_FAIL",
+    "CANCELLED",
+    "DEADLINE",
+    "FAILED",
+    "NODE_FAIL",
+    "OUT_OF_MEMORY",
+    "PREEMPTED",
+    "TIMEOUT",
+}
+
+
+def _slurm_job_id(output):
+    job_id = output.strip().split(";")[0]
+    if not job_id.isdigit():
+        raise RuntimeError(f"Unexpected sbatch job ID: {output.strip()!r}")
+    return job_id
+
+
+def _slurm_state(state):
+    return state.split()[0].rstrip("+")
+
+
 def submit_jobs(
     mainParallel_path,
     bash_file_path,
@@ -327,9 +350,7 @@ def submit_jobs(
         if return_job_ids:
             command.insert(1, "--parsable")
             output = subprocess.check_output(command, text=True)
-            job_id = output.strip().split(";")[0]
-            if not job_id.isdigit():
-                raise RuntimeError(f"Unexpected sbatch job ID: {output.strip()!r}")
+            job_id = _slurm_job_id(output)
             job_ids[job_id] = subject
         else:
             subprocess.check_call(command)
@@ -476,17 +497,7 @@ def check_user_jobs(username, start_time, job_ids=None):
             if current_job_id and job_id == current_job_id:
                 continue
             # State can carry a suffix, e.g. "CANCELLED by 12345"
-            state = state.split()[0].rstrip("+")
-            failed_states = {
-                "BOOT_FAIL",
-                "CANCELLED",
-                "DEADLINE",
-                "FAILED",
-                "NODE_FAIL",
-                "OUT_OF_MEMORY",
-                "PREEMPTED",
-                "TIMEOUT",
-            }
+            state = _slurm_state(state)
             if state in {
                 "RUNNING",
                 "COMPLETING",
@@ -502,13 +513,13 @@ def check_user_jobs(username, start_time, job_ids=None):
                 status_counts["RUNNING"] += 1
             elif state in status_counts:
                 status_counts[state] += 1
-            elif state in failed_states:
+            elif state in _FAILED_STATES:
                 status_counts["FAILED"] += 1
             else:
                 # A state flag can hide the base state. Holds, launch flags,
                 # and unknown future states do not establish termination.
                 status_counts["PENDING"] += 1
-            if state in failed_states:
+            if state in _FAILED_STATES:
                 failed_jobs.append(job_name)
 
         if job_ids is not None:

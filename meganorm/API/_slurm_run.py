@@ -1,0 +1,251 @@
+"""Reconstruct a SLURM run from captured cohort inputs and isolated attempts."""
+
+from contextlib import contextmanager, nullcontext
+from dataclasses import asdict
+import json
+import os
+from pathlib import Path
+from uuid import uuid4
+
+import pandas as pd
+
+from .datasets import Dataset
+from .slurm import SlurmExecutor, _SlurmRun, CoordinationError, SubmissionQuota
+from ._worker import _digest, _write_json, read_attempt
+from ._processing import WorkerFailure
+
+
+@contextmanager
+def output_lock(root, *, fresh=False):
+    """Lock a writable file shared by coordinators, including on NFS."""
+    root.mkdir(parents=True, exist_ok=True)
+    pointer = root / ".meganorm-slurm" / "current.json"
+    if os.name == "posix":
+        import fcntl
+
+        handle = (root / ".meganorm-run.lock").open("a+b")
+    else:
+        handle = nullcontext()
+    with handle:
+        if os.name == "posix":
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as error:
+                raise CoordinationError(f"Another pipeline is using {root}.") from error
+        if (
+            fresh
+            and pointer.exists()
+            and not json.loads(pointer.read_text())["complete"]
+        ):
+            raise RuntimeError(
+                "Use Pipeline.rerun() to recover this SLURM run, or choose another output directory."
+            )
+        yield
+
+
+def extraction_lock(root, executor):
+    # SLURM holds the top-level lock until its final checkpoint is published.
+    return (
+        nullcontext()
+        if isinstance(executor, _SlurmRun)
+        else output_lock(root, fresh=True)
+    )
+
+
+def _jsonable(value):
+    return json.loads(json.dumps(value, default=str, allow_nan=False))
+
+
+def _settings(dataset):
+    return {
+        key: getattr(dataset, key)
+        for key in (
+            "name",
+            "root",
+            "task",
+            "extension",
+            "demographics",
+            "participant_id",
+            "device",
+            "line_freq",
+            "options",
+            "units",
+        )
+    }
+
+
+def _contract(pipeline):
+    contract = pipeline._contract
+    if contract is None:
+        return None
+    return dict(
+        recipe=contract.recipe.sha256,
+        covariates=contract.covariates,
+        responses=contract.responses,
+        batches=contract.batch_effects,
+        participant_id=contract.participant_id,
+        units=contract.units,
+    )
+
+
+def _inputs(dataset, manifest):
+    paths = set()
+    for row in manifest.to_dict("records"):
+        for field in (
+            "rest_record",
+            "empty_room_record",
+            "event_record",
+            "pos_path",
+            "trans_path",
+            "annotation_path",
+            "layout_path",
+        ):
+            if value := row.get(field):
+                paths.update(Path(part) for part in str(value).split("*") if part)
+    stamps = {}
+    for path in sorted(paths):
+        members = sorted(path.rglob("*")) if path.is_dir() else [path]
+        for member in members:
+            if member.is_file():
+                stat = member.stat()
+                stamps[str(member)] = [stat.st_size, stat.st_mtime_ns]
+    return dict(
+        recordings=stamps,
+        demographics=_digest(dataset.demographics) if dataset.demographics else None,
+    )
+
+
+def _manifest(rows):
+    frame = pd.DataFrame(rows)
+    frame["recording_paths"] = frame.recording_paths.map(
+        lambda paths: tuple(map(Path, paths))
+    )
+    frame["selected_recording"] = frame.selected_recording.map(Path)
+    return frame
+
+
+def _check_mode(pipeline, executor):
+    if (
+        pipeline.config.analysis_type != "rest"
+        or pipeline.config.apply_source_localization
+    ):
+        raise ValueError(
+            "SLURM currently supports sensor-space resting-state pipelines."
+        )
+    executor.check_environment()
+
+
+def run_slurm(pipeline, datasets=None, executor=None):
+    """Run inside the output lock. Only the coordinator writes run state."""
+    root = pipeline.output_dir
+    store = root / ".meganorm-slurm"
+    pointer = store / "current.json"
+    recovering = datasets is None
+    if recovering:
+        if not pointer.is_file():
+            raise ValueError(f"No recorded SLURM run in {root}.")
+        state = json.loads(pointer.read_text())
+        if state.get("version") != 1 or state["root"] != str(root):
+            raise CoordinationError("Unsupported or relocated SLURM run.")
+        if state.get("fatal"):
+            raise CoordinationError(state["fatal"])
+        if state["config"] != pipeline.config.model_dump(mode="json") or state[
+            "contract"
+        ] != _jsonable(_contract(pipeline)):
+            raise ValueError(
+                "Scientific configuration or model contract differs from the original run."
+            )
+        executor = SlurmExecutor(**state["resources"]) if executor is None else executor
+        datasets = [Dataset(**cohort["dataset"]) for cohort in state["cohorts"]]
+        manifests = [_manifest(cohort["records"]) for cohort in state["cohorts"]]
+    else:
+        manifests = [dataset.discover() for dataset in datasets]
+    if not isinstance(executor, SlurmExecutor):
+        raise TypeError("SLURM recovery requires a SlurmExecutor.")
+    _check_mode(pipeline, executor)
+    cohorts = []
+    recordings = set()
+    for dataset, frame in zip(datasets, manifests):
+        pipeline._preflight([dataset], frame)
+        paths = {p.resolve() for group in frame.recording_paths for p in group}
+        if paths & recordings:
+            raise ValueError("Duplicate recordings across datasets.")
+        recordings.update(paths)
+        cohorts.append(
+            _jsonable(
+                dict(
+                    dataset=_settings(dataset),
+                    records=frame.to_dict("records"),
+                    inputs=_inputs(dataset, frame),
+                )
+            )
+        )
+    recipe = pipeline._snapshot(
+        datasets, pd.concat(manifests, ignore_index=True)
+    ).recipe.sha256
+    if recovering:
+        if cohorts != state["cohorts"] or recipe != state["recipe"]:
+            raise ValueError(
+                "Cohort inputs, metadata or scientific recipe changed since submission."
+            )
+    else:
+        state = dict(
+            version=1,
+            root=str(root),
+            run=uuid4().hex,
+            complete=False,
+            cohorts=cohorts,
+            recipe=recipe,
+            config=pipeline.config.model_dump(mode="json"),
+            contract=_jsonable(_contract(pipeline)),
+            resources=asdict(executor),
+        )
+    guard = nullcontext() if recovering else output_lock(root, fresh=True)
+    with guard:
+        return _dispatch(
+            pipeline, executor, datasets, manifests, pointer, state, recovering
+        )
+
+
+def _dispatch(pipeline, executor, datasets, manifests, pointer, state, recovering):
+    from .pipeline import _FeatureSchemaError, _PipelineCompatibilityError
+
+    directory = pointer.parent / state["run"]
+    session = _SlurmRun(executor, directory, recovering)
+    if recovering:
+        session.deferred = {tuple(key) for key in state.get("deferred", [])}
+        session.reconcile()
+        for key, job in session.jobs.items():
+            info = {"dataset": key[0], "participant_id": key[1]}
+            if job.get("validated"):
+                read_attempt(session.tasks[key], info)
+            elif job["state"] == "COMPLETED" and "validated" not in job:
+                # The previous coordinator may have stopped before collection.
+                try:
+                    read_attempt(session.tasks[key], info)
+                except (OSError, ValueError, KeyError, WorkerFailure):
+                    session.outcome(info, False)
+    else:
+        session.initial_state = state
+    try:
+        result = pipeline._run_datasets(datasets, session, manifests)
+    except SubmissionQuota:
+        if not recovering:
+            state["deferred"] = [
+                [ds.name, subject]
+                for ds, frame in zip(datasets, manifests)
+                for subject in frame.participant_id
+                if (ds.name, subject) not in session.jobs
+            ]
+            _write_json(pointer, state)
+        raise
+    except (_PipelineCompatibilityError, _FeatureSchemaError) as error:
+        state["fatal"] = str(error)
+        _write_json(pointer, state)
+        raise
+    state["complete"] = bool(
+        result.processing.status.eq("success").all()
+        and len(result.processing) == sum(map(len, manifests))
+    )
+    _write_json(pointer, state)
+    return result

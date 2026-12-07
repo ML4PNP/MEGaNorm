@@ -1,5 +1,6 @@
 """Combine ordinary dataset runs without changing recording-level identities."""
 
+from contextlib import nullcontext
 import json
 import logging
 import uuid
@@ -19,9 +20,9 @@ def _qualified(dataset, subject):
     return f"{quote(dataset, safe='')}::{quote(str(subject), safe='')}"
 
 
-def run_cohorts(pipeline, datasets, *, executor=None):
+def run_cohorts(pipeline, datasets, *, executor=None, captured=None):
     """Keep worker IDs local and qualify the combined modeling/report indices."""
-    from .pipeline import Pipeline, _NoUsableParticipants, _FeatureSchemaError
+    from ._slurm_run import extraction_lock
 
     is_erp = pipeline.config.analysis_type == "erp"
     root = (
@@ -32,10 +33,10 @@ def run_cohorts(pipeline, datasets, *, executor=None):
     manifests = []
     seen_recordings = set()
     # Validate every source before clearing outputs or processing any cohort.
-    for dataset in datasets:
+    for position, dataset in enumerate(datasets):
         if root.is_relative_to(dataset.root):
             raise ValueError("output_dir must be outside every input dataset root.")
-        manifest = dataset.discover()
+        manifest = dataset.discover() if captured is None else captured[position]
         for paths in manifest.recording_paths:
             resolved = {path.resolve() for path in paths}
             if resolved & seen_recordings:
@@ -52,10 +53,22 @@ def run_cohorts(pipeline, datasets, *, executor=None):
             pipeline._preflight_erp([dataset], manifest)
         manifests.append(manifest)
     snapshot = pipeline._snapshot(datasets, pd.concat(manifests, ignore_index=True))
+    guard = nullcontext() if is_erp else extraction_lock(root, executor)
+    with guard:
+        return _collect_cohorts(
+            pipeline, datasets, manifests, snapshot, root, executor, is_erp
+        )
+
+
+def _collect_cohorts(pipeline, datasets, manifests, snapshot, root, executor, is_erp):
+    from .pipeline import Pipeline, _NoUsableParticipants, _FeatureSchemaError
+
     config = snapshot.config
     config._pipeline_contract = pipeline._contract
     if not is_erp:
-        pipeline._reset_outputs(datasets, pd.concat(manifests, ignore_index=True))
+        pipeline._prepare_outputs(
+            datasets, pd.concat(manifests, ignore_index=True), executor
+        )
     root.mkdir(parents=True, exist_ok=True)
     config.save(str(root / "config.json"), overwrite=True)
     paths = {
@@ -175,7 +188,13 @@ def run_cohorts(pipeline, datasets, *, executor=None):
             frames.append(data)
             accepted = True
         except _NoUsableParticipants:
-            if pipeline.on_error == "raise":
+            if pipeline.on_error == "raise" and not (
+                getattr(executor, "recovering", False)
+                and runner._last_report is not None
+                and runner._last_report[0]
+                .status.isin(["not_started", "cancelled"])
+                .all()
+            ):
                 raise
         except Exception as error:
             rejection = error

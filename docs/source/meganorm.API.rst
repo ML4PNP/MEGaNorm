@@ -10,9 +10,40 @@ multi-dataset examples, result interpretation, and rerun cleanup behavior.
 See :doc:`configuration` for processing settings and JSON configuration files,
 and :doc:`erp_quickstart` for EEG ERP extraction.
 
-The local API and the SLURM runner share the processing configuration. Use the
-local API for sequential cohort processing; use the cluster notebook for the
-existing SLURM workflow. ``Pipeline`` does not submit cluster jobs.
+SLURM participant jobs
+----------------------
+
+On a shared SLURM installation, use the same Python environment and absolute
+paths on the submission host and compute nodes. The coordinator uses
+``sbatch``, ``sacct``, ``squeue`` and ``scancel``. Keep the Python session alive
+during each synchronous call.
+
+.. code:: python
+
+   from meganorm.API import Pipeline, SlurmExecutor
+
+   executor = SlurmExecutor(partition="compute", memory="8G", time="01:00:00",
+                            cpus_per_task=1, max_retries=2)
+   pipeline = Pipeline(config=config, output_dir=output_dir)
+   features = pipeline.run(datasets, executor=executor)
+
+SLURM schedules one job per participant within the current cohort. Sensor-space
+resting-state extraction is supported. A node failure, boot failure or
+preemption can trigger up to ``max_retries`` additional submissions per
+participant (default zero). After other failures, inspect ``processing.csv``
+for the participant outcome, job ID and log paths. A SLURM accounting delay
+can leave jobs unresolved. If a submission quota persists after backoff,
+the coordinator records the deferred work. Recovery can submit that backlog
+without duplicating jobs already accepted by SLURM.
+
+Call ``pipeline.rerun()`` to reconcile outstanding jobs and give confirmed
+failures one further attempt. It returns a combined feature dataset in
+manifest order and preserves accepted participant files. Supply
+``executor=SlurmExecutor(...)`` to request different resources. After a kernel
+restart, reconstruct the pipeline with the original config and output
+directory. Keep the private ``.meganorm-slurm`` directory alongside the
+outputs because it holds the attempt history and the published files' targets.
+See ``notebooks/slurm_pipeline_tutorial.ipynb`` for a two-cohort example.
 
 .. automodule:: meganorm.API.datasets
    :members: Dataset
