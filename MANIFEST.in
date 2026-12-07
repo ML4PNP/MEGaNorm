@@ -16,4 +16,3 @@ global-exclude .DS_Store ._*
 include notebooks/getting_started.ipynb
 include notebooks/erp_idp_extraction_tutorial.ipynb
 include notebooks/model_sharing_tutorial.ipynb
-include notebooks/slurm_pipeline_tutorial.ipynb

@@ -80,9 +80,20 @@ See :doc:`configuration` to adjust settings or load them from a JSON file.
 3. Extract features for the cohort
 --------------------------------------
 
+By default, participants are processed sequentially. For sensor-space
+resting-state data, you can select SLURM to submit one job per participant.
+Start the notebook or script on a host that can submit jobs, keep it running,
+and use paths and a Python environment accessible on all compute nodes.
+
 .. code-block:: python
 
-   features = Pipeline(config=config, output_dir=output_dir).run(dataset)
+   executor = None  # Process participants sequentially on this machine.
+   # On SLURM, uncomment both lines and adjust resources for your cluster.
+   # from meganorm.API import SlurmExecutor
+   # executor = SlurmExecutor(partition="compute", memory="8G", time="01:00:00")
+
+   pipeline = Pipeline(config=config, output_dir=output_dir)
+   features = pipeline.run(dataset, executor=executor)
    print(features.data.head())
    print("Available features:", features.feature_names)
    print("Processing outcomes:")
@@ -92,10 +103,13 @@ See :doc:`configuration` to adjust settings or load them from a JSON file.
 Processing continues if an individual participant fails, and only successful
 participants enter the feature table. Inspect ``features.processing`` for
 failed participants and their log locations. If no participants succeed, the
-pipeline raises an error. To stop at the first processing failure, use
+pipeline raises an error. For serial execution, to stop at the first processing failure, use
 ``Pipeline(config=config, output_dir=output_dir, on_error="raise")``.
 
-Rerunning extraction in the same output directory warns and replaces the
+After a SLURM run, correct any participant failures and call
+``features = pipeline.rerun()`` to recover them and retain successful results.
+
+Starting a fresh serial extraction in the same output directory warns and replaces the
 previous extraction results, including saved processing files. Use a different
 output directory if you want to retain an earlier run.
 
@@ -169,7 +183,7 @@ Describe each cohort separately and pass their list to the pipeline:
    combined_features = Pipeline(
        config=config,
        output_dir=Path("./combined_results"),
-   ).run([dataset, second_dataset])
+   ).run([dataset, second_dataset], executor=executor)
 
    print(combined_features.data.groupby("dataset").size())
 
@@ -219,9 +233,7 @@ Further examples
 --------------------
 
 The ``notebooks/getting_started.ipynb`` notebook follows this guide. For more
-processing options, see :doc:`meganorm.API` and the
-`feature extraction tutorial
-<https://github.com/ML4PNP/MEGaNorm/blob/main/notebooks/feature_extraction_tutorial.ipynb>`_.
+processing options, see :doc:`meganorm.API` and :doc:`configuration`.
 For model choices and diagnostics, see the
 `PCNtoolkit tutorials
 <https://pcntoolkit.readthedocs.io/en/stable/pages/tutorials.html>`_.

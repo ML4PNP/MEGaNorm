@@ -43,7 +43,7 @@ manifest order and preserves accepted participant files. Supply
 restart, reconstruct the pipeline with the original config and output
 directory. Keep the private ``.meganorm-slurm`` directory alongside the
 outputs because it holds the attempt history and the published files' targets.
-See ``notebooks/slurm_pipeline_tutorial.ipynb`` for a two-cohort example.
+See :doc:`getting_started` for a two-cohort example.
 
 .. automodule:: meganorm.API.datasets
    :members: Dataset

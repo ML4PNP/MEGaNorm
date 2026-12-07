@@ -96,13 +96,10 @@ Here, ``dataset`` is the ``Dataset`` described in :doc:`getting_started`.
 ``Pipeline.run`` also accepts a list of datasets. Describe cohorts with
 different processing needs separately and use a configuration suited to each.
 
-For the SLURM workflow, pass a ``Config`` object as ``config_file`` to
-``sbatch_feature_extraction_runner``. The runner saves the JSON file for the
-participant jobs. Scheduler settings such as ``conda_env``, ``modules``,
-``partition``, and ``memory`` belong in ``job_configs``. See the
-`cluster feature-extraction notebook
-<https://github.com/ML4PNP/MEGaNorm/blob/main/notebooks/feature_extraction_tutorial.ipynb>`_
-for a complete example.
+For sensor-space resting-state extraction on SLURM, pass a ``SlurmExecutor``
+to ``Pipeline.run``. Set per-participant resources such as memory, time and
+partition on the executor. See :doc:`getting_started` for the local and SLURM
+examples.
 
 Settings to check for your recordings
 -------------------------------------
