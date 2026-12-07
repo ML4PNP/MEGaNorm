@@ -53,6 +53,52 @@ directory. Keep the private ``.meganorm-slurm`` directory alongside the
 outputs because it holds the attempt history and the published files' targets.
 See :doc:`getting_started` for a two-cohort example.
 
+Detached submission from a notebook
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+To close the notebook while jobs are queued or running, submit the pipeline
+to a SLURM coordinator. Once ``submit()`` returns, SLURM owns the coordinator
+job and the kernel can shut down immediately.
+
+.. code-block:: python
+
+   from meganorm.API import Pipeline, SlurmExecutor
+
+   pipeline = Pipeline(config=config, output_dir=work / "reference_features")
+   executor = SlurmExecutor(memory="8G", time="05:00:00")
+   run = executor.submit(pipeline, datasets, coordinator_time="1-00:00:00")
+   print(run.status())
+
+The coordinator runs on a compute node and needs permission to submit and
+monitor participant jobs from that node. It uses one CPU and the executor's
+partition, account and memory. Choose a coordinator time limit that covers
+participant queueing, processing, retries and final aggregation. The default
+uses the executor's time limit. Use a fresh shared output directory for an
+independent run. Repeating the same detached submission in its output directory
+reconnects to the recorded run.
+
+In a fresh kernel, supply just the output directory:
+
+.. code-block:: python
+
+   from meganorm.API import SlurmExecutor
+
+   run = SlurmExecutor.open_run(work / "reference_features")
+   print(run.status())
+   features = run.collect()
+
+Status includes the coordinator job ID, per-dataset counts from the most recent
+checkpoint, and log locations. A completed coordinator can have participant
+failures. Inspect ``features.processing`` for individual outcomes.
+Interrupting ``collect()`` stops the wait and you can collect again later.
+Use ``run.cancel()`` to stop further submissions and request cancellation of
+the coordinator and its active participant jobs. Completed outputs remain on
+disk. If accounting has yet to confirm an in-flight submission, cancellation
+reports its unique job name. Call ``cancel()`` again after SLURM records it.
+If the coordinator fails, inspect the reported state and coordinator
+error log. For a recoverable failure, recreate the original pipeline and call
+``pipeline.rerun()`` to reconcile accepted jobs and recover eligible work.
+
 .. automodule:: meganorm.API.datasets
    :members: Dataset
 

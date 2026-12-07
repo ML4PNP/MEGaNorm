@@ -16,7 +16,7 @@ from ._worker import _digest, _write_json, read_attempt
 
 
 @contextmanager
-def output_lock(root, *, fresh=False):
+def output_lock(root, *, fresh=False, wait=False):
     """Lock a writable file shared by coordinators, including on NFS."""
     root.mkdir(parents=True, exist_ok=True)
     pointer = root / ".meganorm-slurm" / "current.json"
@@ -29,7 +29,7 @@ def output_lock(root, *, fresh=False):
     with handle:
         if os.name == "posix":
             try:
-                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(handle, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
             except BlockingIOError as error:
                 raise CoordinationError(f"Another pipeline is using {root}.") from error
         if (
@@ -135,18 +135,48 @@ def _check_mode(pipeline, executor):
     executor.check_environment()
 
 
-def run_slurm(pipeline, datasets=None, executor=None):
+def run_slurm(
+    pipeline,
+    datasets=None,
+    executor=None,
+    *,
+    detached=False,
+    coordinator=None,
+    coordinator_time=None,
+):
     """Run inside the output lock. Only the coordinator writes run state."""
     root = pipeline.output_dir
     store = root / ".meganorm-slurm"
     pointer = store / "current.json"
-    recovering = datasets is None
-    if recovering:
+    restoring = datasets is None
+    recovering = restoring and coordinator is None
+    if restoring:
         if not pointer.is_file():
             raise ValueError(f"No recorded SLURM run in {root}.")
         state = json.loads(pointer.read_text())
         if state.get("version") != 1 or state["root"] != str(root):
             raise CoordinationError("Unsupported or relocated SLURM run.")
+        if coordinator is not None and state["run"] != coordinator:
+            raise CoordinationError("The detached run has been superseded.")
+        if state.get("submission_rejected"):
+            raise CoordinationError(
+                "Coordinator submission was rejected. Submit the pipeline again."
+            )
+        if recovering and state.get("detached"):
+            from ._detached import DetachedRun
+
+            handle = DetachedRun.open(root)
+            handle.check_recovery()
+            if not (handle.directory / "prepared").exists():
+                if handle.cancel_requested:
+                    raise CoordinationError(
+                        "Detached run cancelled before extraction started."
+                    )
+                # A coordinator can time out before it prepares a reused output directory.
+                recovering = False
+            if handle.cancel_requested:
+                state["resume_unsubmitted"] = False
+                state.pop("deferred", None)
         if state.get("fatal"):
             raise CoordinationError(state["fatal"])
         if state["config"] != pipeline.config.model_dump(mode="json") or state[
@@ -187,7 +217,7 @@ def run_slurm(pipeline, datasets=None, executor=None):
     recipe = pipeline._snapshot(
         datasets, pd.concat(manifests, ignore_index=True)
     ).recipe.sha256
-    if recovering:
+    if restoring:
         if cohorts != state["cohorts"] or recipe != state["recipe"]:
             raise ValueError(
                 "Cohort inputs, metadata or scientific recipe changed since submission."
@@ -205,11 +235,29 @@ def run_slurm(pipeline, datasets=None, executor=None):
             contract=_jsonable(_contract(pipeline)),
             resources=asdict(executor),
         )
-    guard = nullcontext() if recovering else output_lock(root, fresh=True)
+    if detached:
+        from ._detached import existing_handoff
+
+        state["coordinator_options"] = dict(
+            time=coordinator_time, on_error=pipeline.on_error
+        )
+        existing = existing_handoff(pointer, state)
+        if existing is not None:
+            return existing
+    guard = nullcontext() if restoring else output_lock(root, fresh=True)
     with guard:
-        return _dispatch(
+        if detached:
+            from ._detached import handoff
+
+            return handoff(pipeline, executor, pointer, state, coordinator_time)
+        result = _dispatch(
             pipeline, executor, datasets, manifests, pointer, state, recovering
         )
+        if state.get("detached"):
+            from ._detached import DetachedRun
+
+            DetachedRun.open(root).publish(result)
+        return result
 
 
 def _dispatch(pipeline, executor, datasets, manifests, pointer, state, recovering):
@@ -217,6 +265,12 @@ def _dispatch(pipeline, executor, datasets, manifests, pointer, state, recoverin
 
     directory = pointer.parent / state["run"]
     session = _SlurmRun(executor, directory, recovering)
+    if state.get("detached"):
+        from ._detached import DetachedRun, _Progress
+
+        session.progress_observer = _Progress(directory, state, session.jobs)
+        if not recovering:
+            session.submission_guard = DetachedRun(directory).submission_guard
     if recovering:
         session.deferred = {tuple(key) for key in state.get("deferred", [])}
         session.resume_unsubmitted = state.get("resume_unsubmitted", False)
@@ -254,6 +308,9 @@ def _dispatch(pipeline, executor, datasets, manifests, pointer, state, recoverin
             state.pop("deferred", None)
             _write_json(pointer, state)
         raise
+    finally:
+        if session.progress_observer is not None:
+            session.progress_observer.flush()
     state["complete"] = bool(
         result.processing.status.eq("success").all()
         and len(result.processing) == sum(map(len, manifests))

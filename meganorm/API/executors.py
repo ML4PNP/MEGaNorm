@@ -3,8 +3,8 @@
 from abc import ABC, abstractmethod
 from collections import OrderedDict
 from collections.abc import Callable, Sequence
-from contextlib import AbstractContextManager, contextmanager
-from dataclasses import asdict, dataclass
+from contextlib import AbstractContextManager, contextmanager, nullcontext
+from dataclasses import asdict, dataclass, replace
 import hashlib
 import json
 import logging
@@ -117,6 +117,30 @@ class SlurmExecutor(Executor):
             ):
                 raise ValueError(f"Invalid SLURM {name}.")
 
+    def submit(self, pipeline, datasets, *, coordinator_time=None):
+        """Hand a pipeline to a SLURM coordinator and return its durable handle."""
+        from ._slurm_run import run_slurm
+
+        deadline = (
+            self.time
+            if coordinator_time is None
+            else replace(self, time=coordinator_time).time
+        )
+        return run_slurm(
+            pipeline,
+            pipeline._prepare_run(datasets),
+            self,
+            detached=True,
+            coordinator_time=deadline,
+        )
+
+    @staticmethod
+    def open_run(output_dir):
+        """Open the current detached run without submitting jobs."""
+        from ._detached import DetachedRun
+
+        return DetachedRun.open(output_dir)
+
     def check_environment(self):
         for name in ("sbatch", "sacct", "squeue", "scancel"):
             if not shutil.which(name):
@@ -139,10 +163,10 @@ class SlurmExecutor(Executor):
             yield result_for
 
 
-def _command(argv, **kwargs):
+def _command(argv, *, timeout=60, **kwargs):
     try:
         return subprocess.run(
-            argv, capture_output=True, text=True, timeout=60, **kwargs
+            argv, capture_output=True, text=True, timeout=timeout, **kwargs
         )
     except (OSError, subprocess.TimeoutExpired) as error:
         raise CoordinationError(
@@ -168,6 +192,8 @@ class _SlurmRun(Executor):
     """One coordinator under the output-directory lock."""
 
     def __init__(self, resources, directory, recovering):
+        self.progress_observer = None
+        self.submission_guard = nullcontext
         self.deferred = set()
         self.resume_unsubmitted = False
         self.pending = OrderedDict()
@@ -196,8 +222,17 @@ class _SlurmRun(Executor):
         job = self.jobs[key]
         job.update(values)
         _write_json(self.tasks[key].with_name("job.json"), job)
+        if self.progress_observer is not None:
+            phase = job["state"]
+            if phase == "COMPLETED" and job.get("validated") is False:
+                phase = "INVALID_OUTPUT"
+            self.progress_observer.update(key, phase)
 
     def submit(self, info, config_path):
+        with self.submission_guard():
+            self._submit(info, config_path)
+
+    def _submit(self, info, config_path):
         key = (info["dataset"], info["participant_id"])
         self.original_jobs.discard(key)
         self.missing.pop(key, None)
@@ -329,6 +364,8 @@ class _SlurmRun(Executor):
                     continue
                 seen.add(key)
                 state = _slurm_state(fields[1])
+                if self.progress_observer is not None:
+                    self.progress_observer.update(key, state)
                 if state in _FAILED_STATES or state == "COMPLETED":
                     if (
                         state in _TRANSIENT
@@ -339,6 +376,8 @@ class _SlurmRun(Executor):
                         continue
                     self.save(key, state=state)
                     self.active.discard(key)
+        if self.progress_observer is not None:
+            self.progress_observer.flush()
         return seen
 
     def poll(self):
@@ -421,6 +460,8 @@ class _SlurmRun(Executor):
         while self.pending and len(self.active) < _MAX_IN_FLIGHT:
             _, (info, config_path) = self.pending.popitem(last=False)
             self.submit(info, config_path)
+        if self.progress_observer is not None:
+            self.progress_observer.flush()
 
     @contextmanager
     def execute(self, records, *, worker, config_path, temp_dir):

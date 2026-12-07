@@ -227,10 +227,12 @@ class Pipeline:
             if executor.initial_state is not None:
                 from ._worker import _write_json
 
-                executor.directory.mkdir(parents=True)
+                executor.directory.mkdir(parents=True, exist_ok=True)
                 _write_json(
                     executor.directory.parent / "current.json", executor.initial_state
                 )
+                if executor.initial_state.get("detached"):
+                    (executor.directory / "prepared").touch()
                 executor.initial_state = None
         else:
             (self.output_dir / ".meganorm-slurm" / "current.json").unlink(
@@ -312,6 +314,15 @@ class Pipeline:
                 raise ValueError(
                     "ERP currently supports only default serial execution."
                 )
+        datasets = self._prepare_run(dataset)
+        from ._slurm_run import run_slurm
+        from .executors import SlurmExecutor
+
+        if isinstance(executor, SlurmExecutor):
+            return run_slurm(self, datasets, executor)
+        return self._run_datasets(datasets, executor)
+
+    def _prepare_run(self, dataset):
         self._last_report = None
         self.config = self.config._validated_copy()
         self.config._pipeline_contract = self._contract
@@ -324,13 +335,7 @@ class Pipeline:
             )
         if len({d.name for d in datasets}) != len(datasets):
             raise ValueError("Dataset names must be unique.")
-        datasets = copy.deepcopy(datasets)
-        from ._slurm_run import run_slurm
-        from .executors import SlurmExecutor
-
-        if isinstance(executor, SlurmExecutor):
-            return run_slurm(self, datasets, executor)
-        return self._run_datasets(datasets, executor)
+        return copy.deepcopy(datasets)
 
     def rerun(self, *, executor=None) -> FeatureDataset:
         """Recover a recorded SLURM run, giving failed participants one new attempt."""
