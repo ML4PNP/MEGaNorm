@@ -11,6 +11,7 @@ from typing import Literal
 import pandas as pd
 from meganorm.utils.IO import Config, select_session_path
 from meganorm.utils.parallel import collect_results
+from .executors import Executor, _SerialExecutor
 from .datasets import Dataset, _path
 from ._metadata import attach_metadata
 from ._processing import process_participant, process_erp_participant
@@ -24,6 +25,14 @@ from ._provenance import (
 )
 
 _LOG = logging.getLogger("meganorm.API.pipeline")
+
+
+def _extract_participant(info, *, participant_id, config_path, temp_dir):
+    """Require each worker invocation to produce a fresh participant file."""
+    (temp_dir / f"{participant_id}.csv").unlink(missing_ok=True)
+    process_participant(
+        info, participant_id=participant_id, config_path=config_path, temp_dir=temp_dir
+    )
 
 
 class _NoUsableParticipants(RuntimeError):
@@ -272,8 +281,17 @@ class Pipeline:
             else:
                 shutil.rmtree(path)
 
-    def run(self, dataset: Dataset | Sequence[Dataset]) -> FeatureDataset:
-        """Process one or several datasets, returning a FeatureDataset."""
+    def run(
+        self, dataset: Dataset | Sequence[Dataset], *, executor: Executor | None = None
+    ) -> FeatureDataset:
+        """Process datasets with optional participant execution for resting-state data."""
+        if executor is not None:
+            if not isinstance(executor, Executor):
+                raise TypeError("executor must be a MEGaNorm Executor.")
+            if self.config.analysis_type == "erp":
+                raise ValueError(
+                    "ERP currently supports only default serial execution."
+                )
         self._last_report = None
         self.config = self.config._validated_copy()
         self.config._pipeline_contract = self._contract
@@ -291,7 +309,7 @@ class Pipeline:
             from ._cohorts import run_cohorts
 
             try:
-                result = run_cohorts(self, datasets)
+                result = run_cohorts(self, datasets, executor=executor)
                 if self._contract is not None:
                     self._contract.validate_result(result)
                 return result
@@ -300,7 +318,7 @@ class Pipeline:
                     self._reject_report(error)
                 raise
         manifest = pd.concat([d.discover() for d in datasets], ignore_index=True)
-        return self._run_single(datasets, manifest)
+        return self._run_single(datasets, manifest, executor=executor)
 
     def _snapshot(self, datasets, manifest):
         snapshot = capture_provenance(
@@ -381,9 +399,9 @@ class Pipeline:
         config.save(str(path))
         return path
 
-    def _run_single(self, datasets, manifest):
+    def _run_single(self, datasets, manifest, *, executor=None):
         try:
-            result = self._execute_single(datasets, manifest)
+            result = self._execute_single(datasets, manifest, executor=executor)
             if self._contract is not None:
                 self._contract.validate_result(result)
             return result
@@ -392,7 +410,7 @@ class Pipeline:
                 self._reject_report(error)
             raise
 
-    def _execute_single(self, datasets, manifest):
+    def _execute_single(self, datasets, manifest, *, executor=None):
         """Execute a captured discovery manifest without re-discovering inputs."""
         self._last_report = None
         if manifest.participant_id.duplicated().any():
@@ -457,73 +475,76 @@ class Pipeline:
             _LOG.info("Found %d participants", len(manifest))
         try:
             worker_config_path = self._worker_config_path(config_path)
-            for info in manifest.to_dict("records"):
-                participant = info["participant_id"]
-                path = temp / f"{participant}.csv"
-                log = (
-                    root
-                    / "Features"
-                    / "Saved_outputs"
-                    / "log_summary"
-                    / f"subject_{participant}_report.log"
-                )
-                row = processing_row(info, feature_path=path, log_path=log)
-                rows.append(row)
-                try:
-                    if self.progress:
-                        _LOG.info(
-                            "Processing %s (%d/%d)",
-                            participant,
-                            len(rows),
-                            len(manifest),
-                        )
-                    # A successful participant must produce its own new CSV.
-                    path.unlink(missing_ok=True)
-                    process_participant(
-                        info,
-                        participant_id=participant,
-                        config_path=worker_config_path,
-                        temp_dir=temp,
+            records = manifest.to_dict("records")
+            backend = _SerialExecutor() if executor is None else executor
+            with backend.execute(
+                records,
+                worker=_extract_participant,
+                config_path=worker_config_path,
+                temp_dir=temp,
+            ) as result_for:
+                for info in records:
+                    participant = info["participant_id"]
+                    path = temp / f"{participant}.csv"
+                    log = (
+                        root
+                        / "Features"
+                        / "Saved_outputs"
+                        / "log_summary"
+                        / f"subject_{participant}_report.log"
                     )
-                    header = pd.read_csv(path, nrows=0)
-                    id_column = header.columns[0]
-                    frame = pd.read_csv(path, dtype={id_column: str}).set_index(
-                        id_column
-                    )
-                    if (
-                        len(frame) != 1
-                        or str(frame.index[0]) != participant
-                        or not frame.columns.is_unique
-                    ):
-                        raise ValueError(
-                            f"Invalid feature table for {participant}; expected one correctly indexed row."
+                    row = processing_row(info, feature_path=path, log_path=log)
+                    rows.append(row)
+                    try:
+                        if self.progress:
+                            _LOG.info(
+                                "Processing %s (%d/%d)",
+                                participant,
+                                len(rows),
+                                len(manifest),
+                            )
+                        result_for(info)
+                        header = pd.read_csv(path, nrows=0)
+                        id_column = header.columns[0]
+                        frame = pd.read_csv(path, dtype={id_column: str}).set_index(
+                            id_column
                         )
-                    names = tuple(c for c in frame if c not in _METADATA and "__" in c)
-                    if not names:
-                        raise _FeatureSchemaError(
-                            f"No extracted features for {participant}."
+                        if (
+                            len(frame) != 1
+                            or str(frame.index[0]) != participant
+                            or not frame.columns.is_unique
+                        ):
+                            raise ValueError(
+                                f"Invalid feature table for {participant}; expected one correctly indexed row."
+                            )
+                        names = tuple(
+                            c for c in frame if c not in _METADATA and "__" in c
                         )
-                    if feature_names is not None and names != feature_names:
-                        raise _FeatureSchemaError(
-                            f"Inconsistent extracted feature columns for {participant}."
+                        if not names:
+                            raise _FeatureSchemaError(
+                                f"No extracted features for {participant}."
+                            )
+                        if feature_names is not None and names != feature_names:
+                            raise _FeatureSchemaError(
+                                f"Inconsistent extracted feature columns for {participant}."
+                            )
+                        if self._contract is not None:
+                            self._contract.validate_features(frame, names)
+                        feature_names = names
+                        row["status"] = "success"
+                        successful[participant] = info
+                    except Exception as error:
+                        row.update(
+                            status="failed",
+                            error_type=type(error).__name__,
+                            error_message=str(error),
                         )
-                    if self._contract is not None:
-                        self._contract.validate_features(frame, names)
-                    feature_names = names
-                    row["status"] = "success"
-                    successful[participant] = info
-                except Exception as error:
-                    row.update(
-                        status="failed",
-                        error_type=type(error).__name__,
-                        error_message=str(error),
-                    )
-                    if self.on_error == "raise" or isinstance(
-                        error, (_FeatureSchemaError, _PipelineCompatibilityError)
-                    ):
-                        raise
-                finally:
-                    report()
+                        if self.on_error == "raise" or isinstance(
+                            error, (_FeatureSchemaError, _PipelineCompatibilityError)
+                        ):
+                            raise
+                    finally:
+                        report()
             if not successful:
                 raise _NoUsableParticipants(
                     "All participants failed; inspect processing.csv and per-participant logs."

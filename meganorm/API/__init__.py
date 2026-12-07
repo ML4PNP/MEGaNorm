@@ -7,6 +7,7 @@ from meganorm.utils.erp import (
     ERPMontageSettings,
 )
 from .datasets import Dataset
+from .executors import Executor
 from .pipeline import Pipeline
 from .modeling import NormativeModel
 from .results import FeatureDataset, NormativeResults
@@ -22,6 +23,7 @@ __all__ = [
     "ERPEventSpec",
     "ERPMontageSettings",
     "Dataset",
+    "Executor",
     "Pipeline",
     "NormativeModel",
     "FeatureDataset",

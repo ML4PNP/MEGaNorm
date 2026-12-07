@@ -19,7 +19,7 @@ def _qualified(dataset, subject):
     return f"{quote(dataset, safe='')}::{quote(str(subject), safe='')}"
 
 
-def run_cohorts(pipeline, datasets):
+def run_cohorts(pipeline, datasets, *, executor=None):
     """Keep worker IDs local and qualify the combined modeling/report indices."""
     from .pipeline import Pipeline, _NoUsableParticipants, _FeatureSchemaError
 
@@ -141,7 +141,9 @@ def run_cohorts(pipeline, datasets):
         accepted = False
         rejection = None
         try:
-            result = runner._run_single([dataset], manifests[position].copy(deep=True))
+            result = runner._run_single(
+                [dataset], manifests[position].copy(deep=True), executor=executor
+            )
             if (
                 feature_names is not None
                 and tuple(result.feature_names) != feature_names

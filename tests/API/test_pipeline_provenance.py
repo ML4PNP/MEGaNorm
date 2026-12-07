@@ -768,3 +768,41 @@ def test_source_replay_verifies_bindings_and_isolates_template_derivatives(
         Pipeline(config=config, output_dir=output, progress=False).run(cohorts)
     summary = json.loads((output / "run_summary.json").read_text())
     assert summary["collected"] == 0 and summary["status"] == "rejected"
+
+
+def test_executor_completion_order_preserves_cohort_results(tmp_path, cohorts):
+    from contextlib import contextmanager
+    from meganorm.API import Executor
+
+    completed = []
+
+    class ReverseExecutor(Executor):
+        @contextmanager
+        def execute(self, records, *, worker, config_path, temp_dir):
+            for info in reversed(records):
+                participant = info["participant_id"]
+                worker(
+                    info,
+                    participant_id=participant,
+                    config_path=config_path,
+                    temp_dir=temp_dir,
+                )
+                completed.append((info["dataset"], participant))
+
+            yield lambda info: None
+
+    serial = Pipeline(config=Config(), output_dir=tmp_path / "serial").run(cohorts)
+    result = Pipeline(config=Config(), output_dir=tmp_path / "custom").run(
+        cohorts, executor=ReverseExecutor()
+    )
+    for dataset in cohorts:
+        original = serial.manifest.loc[
+            serial.manifest.dataset == dataset.name, "source_participant_id"
+        ]
+        assert [p for name, p in completed if name == dataset.name] == list(
+            original[::-1]
+        )
+    pd.testing.assert_frame_equal(result.data, serial.data)
+    pd.testing.assert_series_equal(result.processing.status, serial.processing.status)
+    assert result.feature_names == serial.feature_names
+    assert result.recipe.to_dict() == serial.recipe.to_dict()
