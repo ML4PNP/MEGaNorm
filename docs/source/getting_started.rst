@@ -80,20 +80,13 @@ See :doc:`configuration` to adjust settings or load them from a JSON file.
 3. Extract features for the cohort
 --------------------------------------
 
-By default, participants are processed sequentially. For sensor-space
-resting-state data, you can select SLURM to submit one job per participant.
-Start the notebook or script on a host that can submit jobs, keep it running,
-and use paths and a Python environment accessible on all compute nodes.
+Participants are processed on this machine. For cluster execution, download the
+:download:`parallel SLURM tutorial <../../notebooks/parallel_execution_tutorial.ipynb>`.
 
 .. code-block:: python
 
-   executor = None  # Process participants sequentially on this machine.
-   # On SLURM, uncomment both lines and adjust resources for your cluster.
-   # from meganorm.API import SlurmExecutor
-   # executor = SlurmExecutor(partition="compute", memory="8G", time="01:00:00")
-
    pipeline = Pipeline(config=config, output_dir=output_dir)
-   features = pipeline.run(dataset, executor=executor)
+   features = pipeline.run(dataset)
    print(features.data.head())
    print("Available features:", features.feature_names)
    print("Processing outcomes:")
@@ -105,9 +98,6 @@ participants enter the feature table. Inspect ``features.processing`` for
 failed participants and their log locations. If no participants succeed, the
 pipeline raises an error. For serial execution, to stop at the first processing failure, use
 ``Pipeline(config=config, output_dir=output_dir, on_error="raise")``.
-
-After a SLURM run, correct any participant failures and call
-``features = pipeline.rerun()`` to recover them and retain successful results.
 
 Starting a fresh serial extraction in the same output directory warns and replaces the
 previous extraction results, including saved processing files. Use a different
@@ -183,7 +173,7 @@ Describe each cohort separately and pass their list to the pipeline:
    combined_features = Pipeline(
        config=config,
        output_dir=Path("./combined_results"),
-   ).run([dataset, second_dataset], executor=executor)
+   ).run([dataset, second_dataset])
 
    print(combined_features.data.groupby("dataset").size())
 
