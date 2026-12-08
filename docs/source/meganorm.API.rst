@@ -103,6 +103,36 @@ If the coordinator fails, inspect the reported state and coordinator
 error log. For a recoverable failure, recreate the original pipeline and call
 ``pipeline.rerun()`` to reconcile accepted jobs and recover eligible work.
 
+Selective detached resubmission
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Reopen the original output directory and choose one of the following calls.
+A plain retry uses the saved settings and retries eligible failures. Cancelled
+jobs stay cancelled. Supplying datasets limits new participant jobs to those
+cohorts. Use the original dataset name to correct its settings, or a new name
+to append a cohort.
+
+.. code-block:: python
+
+   run = SlurmExecutor.open_run(work / "reference_features")
+   retry = run.resubmit()  # retry using saved settings
+   # Or, to correct only Aston1:
+   # retry = run.resubmit(datasets=[aston_updated])
+   print(retry.output_dir)  # save this path before closing the kernel
+
+Once the call returns, SLURM owns the revision. In a fresh kernel, pass the
+printed path to ``SlurmExecutor.open_run()`` and call ``collect()``. The original
+output directory still opens the original run. Repeating an identical request
+on the same parent reconnects to its revision. To retry failures from that
+revision, call ``retry.resubmit()``.
+
+The combined result keeps original cohort order and appends new cohorts in
+the order supplied. An updated cohort is rediscovered. A changed rest block
+requires new features for its participants, and a changed recording requires
+new features for its participant. Missing previously recorded participants
+stop submission. Keep the parent run directories and shared inputs available.
+Revisions reference the validated participant outputs in those directories.
+
 .. automodule:: meganorm.API.datasets
    :members: Dataset
 

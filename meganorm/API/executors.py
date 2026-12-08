@@ -198,6 +198,10 @@ class _SlurmRun(Executor):
         self.submission_guard = nullcontext
         self.deferred = set()
         self.resume_unsubmitted = False
+        self.revision_retries = set()
+        self.unattempted = set()
+        self.eligible = None
+        self.inherited = set()
         self.pending = OrderedDict()
         self.missing = {}
         self.shared_queue = False
@@ -220,15 +224,26 @@ class _SlurmRun(Executor):
 
         self.original_jobs = set(self.jobs) if recovering else set()
 
+    def restore_revision(self, state):
+        """Overlay immutable source attempts with jobs owned by this revision."""
+        if revision := state.get("revision"):
+            self.unattempted = {tuple(key) for key in revision["unattempted"]}
+            self.revision_retries = {tuple(key) for key in revision["retries"]}
+            self.eligible = {tuple(key) for key in revision["eligible"]}
+            for entry in revision["inherited"]:
+                job = entry["job"]
+                key = tuple(job["key"])
+                if key not in self.jobs:
+                    self.jobs[key] = job.copy()
+                    self.tasks[key] = Path(entry["task"])
+                    self.inherited.add(key)
+
     def save(self, key, **values):
         job = self.jobs[key]
         job.update(values)
         _write_json(self.tasks[key].with_name("job.json"), job)
         if self.progress_observer is not None:
-            phase = job["state"]
-            if phase == "COMPLETED" and job.get("validated") is False:
-                phase = "INVALID_OUTPUT"
-            self.progress_observer.update(key, phase)
+            self.progress_observer.observe_job(key, job)
 
     def submit(self, info, config_path):
         with self.submission_guard():
@@ -447,7 +462,7 @@ class _SlurmRun(Executor):
 
     def outcome(self, info, accepted):
         key = (info["dataset"], info["participant_id"])
-        if key in self.jobs:
+        if key in self.jobs and key not in self.inherited:
             self.save(key, validated=accepted)
 
     def diagnostics(self, info):
@@ -465,9 +480,11 @@ class _SlurmRun(Executor):
         )
 
     def needs_submission(self, key):
+        if self.eligible is not None and key not in self.eligible:
+            return False
         job = self.jobs.get(key)
         if job is None:
-            return (
+            return key not in self.unattempted and (
                 not self.recovering or self.resume_unsubmitted or key in self.deferred
             )
         if key not in self.original_jobs or key in self.active:
@@ -477,7 +494,7 @@ class _SlurmRun(Executor):
             try:
                 read_attempt(self.tasks[key], info)
             except (OSError, ValueError, KeyError, WorkerFailure):
-                self.outcome(info, False)
+                return True
         return (
             job["state"] in (_FAILED_STATES - {"CANCELLED"}) | {"REJECTED", "QUOTA"}
             or job["state"] == "COMPLETED"
@@ -519,6 +536,8 @@ class _SlurmRun(Executor):
                 job = self.jobs[key]
                 if self.needs_submission(key) or (
                     job["state"] in _TRANSIENT
+                    and key not in self.revision_retries
+                    and key not in self.inherited
                     and not self.recovering
                     and job["number"] <= self.resources.max_retries
                 ):

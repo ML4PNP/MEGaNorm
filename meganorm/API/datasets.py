@@ -40,6 +40,10 @@ def _path(value, root=None):
     return path
 
 
+class _NoRecordingsFound(ValueError):
+    """Discovery found no participants with matching recordings."""
+
+
 class Dataset:
     """Describe one dataset; discovery retains every matching session candidate.
 
@@ -217,7 +221,7 @@ class Dataset:
                 _path(recording)
         subjects = merge_datasets_with_glob({self.name: self._settings()})
         if not subjects:
-            raise ValueError(
+            raise _NoRecordingsFound(
                 f"No recordings found in {self.root} for task={self.task!r}, extension={self.extension!r}."
             )
         rows = []

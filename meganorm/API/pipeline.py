@@ -645,6 +645,14 @@ class Pipeline:
                             and isinstance(backend, _SlurmRun)
                             and backend.recovering
                         )
+                        if (
+                            isinstance(backend, _SlurmRun)
+                            and backend.eligible is not None
+                        ):
+                            skipped |= (
+                                info["dataset"],
+                                participant,
+                            ) not in backend.eligible
                         if (self.on_error == "raise" and not skipped) or isinstance(
                             error, (_FeatureSchemaError, _PipelineCompatibilityError)
                         ):

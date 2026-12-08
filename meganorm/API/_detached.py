@@ -73,8 +73,14 @@ class _Progress:
         self.dirty = True
         self.updated = time.monotonic()
         for key, job in jobs.items():
-            self.update(key, job["state"])
+            self.observe_job(key, job)
         self.flush()
+
+    def observe_job(self, key, job):
+        phase = job["state"]
+        if phase == "COMPLETED" and job.get("validated") is False:
+            phase = "INVALID_OUTPUT"
+        self.update(key, phase)
 
     def update(self, key, state):
         previous = self.states.get(key, "not_submitted")
@@ -128,7 +134,8 @@ def handoff(pipeline, executor, pointer, state, coordinator_time):
     logs.mkdir(mode=0o700, parents=True)
     submission["log_dir"] = str(logs)
     state["detached"] = True
-    _Progress(directory, state, {})
+    inherited = state.get("revision", {}).get("inherited", [])
+    _Progress(directory, state, {tuple(e["job"]["key"]): e["job"] for e in inherited})
     _write_json(
         directory / "inputs.json",
         dict(
@@ -297,7 +304,7 @@ class _RunStatus(dict):
 
 @dataclass(frozen=True)
 class DetachedRun:
-    """A read-only wait handle with explicit, run-scoped cancellation."""
+    """Monitor, collect, cancel or revise a detached SLURM run."""
 
     directory: Path
 
@@ -316,6 +323,39 @@ class DetachedRun:
         ):
             raise CoordinationError("Unsupported or relocated detached SLURM run.")
         return cls(store / run_id)
+
+    @property
+    def output_dir(self):
+        """Shared output directory to pass to SlurmExecutor.open_run()."""
+        return self.directory.parent.parent
+
+    def resubmit(self, *, datasets=None):
+        """Submit a detached revision using saved inputs or updated named cohorts."""
+        from ._slurm_run import prepare_revision
+
+        self.check_recovery()
+        with output_lock(self.output_dir):
+            state = _read(self.directory.parent / "current.json")
+            if state["run"] != self.directory.name:
+                raise CoordinationError("The source run has been superseded.")
+            inputs = _read(self.directory / "inputs.json")
+            pipeline = _saved_pipeline(inputs, self.output_dir)
+            executor = executors.SlurmExecutor(
+                **{"dataset_wise": True, **state["resources"]}
+            )
+            revision = prepare_revision(pipeline, executor, self, state, datasets)
+            pointer = pipeline.output_dir / ".meganorm-slurm" / "current.json"
+            existing = existing_handoff(pointer, revision)
+            if existing is not None:
+                return existing
+            with output_lock(pipeline.output_dir, fresh=True):
+                return handoff(
+                    pipeline,
+                    executor,
+                    pointer,
+                    revision,
+                    revision["coordinator_options"]["time"],
+                )
 
     @property
     def cancel_requested(self):
@@ -520,14 +560,33 @@ class DetachedRun:
             (self.directory / "cancel.sent").touch()
 
 
-def coordinate(directory):
+def _saved_pipeline(inputs, root):
     from .pipeline import Pipeline
     from meganorm.utils.IO import Config
 
+    state = inputs["state"]
+    config = Config.model_validate(state["config"])
+    if contract := state["contract"]:
+        config._pipeline_contract = _PipelineContract(
+            PipelineRecipe(inputs["contract_recipe"]),
+            tuple(contract["covariates"]),
+            tuple(contract["responses"]),
+            tuple(contract["batches"]),
+            contract["participant_id"],
+            _tuples(contract["units"]),
+        )
+    return Pipeline(
+        config=config,
+        output_dir=root,
+        on_error=inputs["on_error"],
+        progress=inputs["progress"],
+    )
+
+
+def coordinate(directory):
     handle = DetachedRun(directory)
     root = directory.parent.parent
     inputs = _read(directory / "inputs.json")
-    state = inputs["state"]
     with output_lock(root, wait=True):
         # SLURM also supplies the ID if the submitting process lost its reply.
         with _gate(directory):
@@ -544,22 +603,7 @@ def coordinate(directory):
             return
         (directory / "claimed").touch(exist_ok=False)
         try:
-            config = Config.model_validate(state["config"])
-            if contract := state["contract"]:
-                config._pipeline_contract = _PipelineContract(
-                    PipelineRecipe(inputs["contract_recipe"]),
-                    tuple(contract["covariates"]),
-                    tuple(contract["responses"]),
-                    tuple(contract["batches"]),
-                    contract["participant_id"],
-                    _tuples(contract["units"]),
-                )
-            pipeline = Pipeline(
-                config=config,
-                output_dir=root,
-                on_error=inputs["on_error"],
-                progress=inputs["progress"],
-            )
+            pipeline = _saved_pipeline(inputs, root)
             run_slurm(pipeline, coordinator=directory.name)
         except BaseException as error:
             _write_json(

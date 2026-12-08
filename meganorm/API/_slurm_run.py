@@ -3,6 +3,7 @@
 from collections import deque
 from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, replace
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -10,7 +11,7 @@ from uuid import uuid4
 
 import pandas as pd
 
-from .datasets import Dataset
+from .datasets import Dataset, _NoRecordingsFound
 from .executors import SlurmExecutor, _SlurmRun, CoordinationError, SubmissionQuota
 from ._worker import _digest, _write_json, read_attempt
 
@@ -88,20 +89,22 @@ def _contract(pipeline):
     )
 
 
+def _record_paths(row):
+    for field in (
+        "rest_record",
+        "empty_room_record",
+        "event_record",
+        "pos_path",
+        "trans_path",
+        "annotation_path",
+        "layout_path",
+    ):
+        if value := row.get(field):
+            yield from (Path(part) for part in str(value).split("*") if part)
+
+
 def _inputs(dataset, manifest):
-    paths = set()
-    for row in manifest.to_dict("records"):
-        for field in (
-            "rest_record",
-            "empty_room_record",
-            "event_record",
-            "pos_path",
-            "trans_path",
-            "annotation_path",
-            "layout_path",
-        ):
-            if value := row.get(field):
-                paths.update(Path(part) for part in str(value).split("*") if part)
+    paths = {path for row in manifest.to_dict("records") for path in _record_paths(row)}
     stamps = {}
     for path in sorted(paths):
         members = sorted(path.rglob("*")) if path.is_dir() else [path]
@@ -133,6 +136,30 @@ def _check_mode(pipeline, executor):
             "SLURM currently supports sensor-space resting-state pipelines."
         )
     executor.check_environment()
+
+
+def _capture(pipeline, datasets, manifests):
+    cohorts = []
+    recordings = set()
+    for dataset, frame in zip(datasets, manifests):
+        pipeline._preflight([dataset], frame)
+        paths = {p.resolve() for group in frame.recording_paths for p in group}
+        if paths & recordings:
+            raise ValueError("Duplicate recordings across datasets.")
+        recordings.update(paths)
+        cohorts.append(
+            _jsonable(
+                dict(
+                    dataset=_settings(dataset),
+                    records=frame.to_dict("records"),
+                    inputs=_inputs(dataset, frame),
+                )
+            )
+        )
+    recipe = pipeline._snapshot(
+        datasets, pd.concat(manifests, ignore_index=True)
+    ).recipe.sha256
+    return cohorts, recipe
 
 
 def run_slurm(
@@ -197,26 +224,7 @@ def run_slurm(
     if not isinstance(executor, SlurmExecutor):
         raise TypeError("SLURM recovery requires a SlurmExecutor.")
     _check_mode(pipeline, executor)
-    cohorts = []
-    recordings = set()
-    for dataset, frame in zip(datasets, manifests):
-        pipeline._preflight([dataset], frame)
-        paths = {p.resolve() for group in frame.recording_paths for p in group}
-        if paths & recordings:
-            raise ValueError("Duplicate recordings across datasets.")
-        recordings.update(paths)
-        cohorts.append(
-            _jsonable(
-                dict(
-                    dataset=_settings(dataset),
-                    records=frame.to_dict("records"),
-                    inputs=_inputs(dataset, frame),
-                )
-            )
-        )
-    recipe = pipeline._snapshot(
-        datasets, pd.concat(manifests, ignore_index=True)
-    ).recipe.sha256
+    cohorts, recipe = _capture(pipeline, datasets, manifests)
     if restoring:
         if cohorts != state["cohorts"] or recipe != state["recipe"]:
             raise ValueError(
@@ -271,6 +279,7 @@ def _dispatch(pipeline, executor, datasets, manifests, pointer, state, recoverin
         else None
     )
     session = _SlurmRun(executor, directory, recovering, log_dir=logs)
+    session.restore_revision(state)
     if state.get("detached"):
         from ._detached import DetachedRun, _Progress
 
@@ -341,3 +350,153 @@ def queue_cohorts(session, manifests, config_path):
 
     session.enqueue(interleaved(), config_path)
     session.shared_queue = True
+
+
+def _changed_paths(before, after):
+    """Include directory recordings when any saved member stamp changed."""
+    changed = set()
+    for name in before.keys() | after.keys():
+        if before.get(name) != after.get(name):
+            path = Path(name)
+            changed.add(path)
+            changed.update(path.parents)
+    return changed
+
+
+def _revision_manifests(datasets, previous, updates):
+    manifests = []
+    for name, dataset in datasets.items():
+        old = previous.get(name)
+        if name not in updates:
+            manifests.append(_manifest(old["records"]))
+            continue
+        old_ids = {row["participant_id"] for row in old["records"]} if old else set()
+        try:
+            frame = dataset.discover()
+        except _NoRecordingsFound as error:
+            if old_ids:
+                raise ValueError(
+                    f"{name}: previously recorded participants missing: {sorted(old_ids)}"
+                ) from error
+            raise
+        if missing := old_ids - set(frame.participant_id):
+            raise ValueError(
+                f"{name}: previously recorded participants missing: {sorted(missing)}"
+            )
+        manifests.append(frame)
+    return manifests
+
+
+def prepare_revision(pipeline, executor, handle, state, supplied):
+    """Preflight a combined cohort manifest and freeze participant retry decisions."""
+    if state.get("fatal"):
+        raise CoordinationError(state["fatal"])
+    _check_mode(pipeline, executor)
+    previous = {c["dataset"]["name"]: c for c in state["cohorts"]}
+    datasets = {name: Dataset(**c["dataset"]) for name, c in previous.items()}
+    updates = (
+        {} if supplied is None else {d.name: d for d in pipeline._prepare_run(supplied)}
+    )
+    original = list(datasets.values())
+    if updates:
+        original_manifest = pd.concat(
+            [_manifest(c["records"]) for c in previous.values()], ignore_index=True
+        )
+        if (
+            pipeline._snapshot(original, original_manifest).recipe.sha256
+            != state["recipe"]
+        ):
+            raise ValueError("Scientific recipe changed since submission.")
+    datasets.update(updates)
+    manifests = _revision_manifests(datasets, previous, updates)
+    cohorts, recipe = _capture(pipeline, list(datasets.values()), manifests)
+    if not updates and recipe != state["recipe"]:
+        raise ValueError("Scientific recipe changed since submission.")
+    source = _SlurmRun(executor, handle.directory, True)
+    source.restore_revision(state)
+    # A new request may explicitly retry failures inherited from an earlier revision.
+    source.original_jobs.update(source.inherited)
+    source.eligible = None
+    source.resume_unsubmitted = (
+        state.get("resume_unsubmitted", False) and not handle.cancel_requested
+    )
+    source.deferred = (
+        set()
+        if handle.cancel_requested
+        else {tuple(k) for k in state.get("deferred", [])}
+    )
+    source.reconcile_intents()
+    source.poll()
+    if source.active:
+        raise CoordinationError(
+            "Source participant jobs are still active. Wait for them to finish before resubmitting."
+        )
+    eligible, inherited, retries, unattempted = [], [], [], []
+    for cohort in cohorts:
+        name = cohort["dataset"]["name"]
+        old = previous.get(name)
+        rows = {r["participant_id"]: r for r in old["records"]} if old else {}
+        new_rows = {r["participant_id"]: r for r in cohort["records"]}
+        if name not in updates and old != cohort:
+            raise ValueError(
+                f"{name}: saved cohort inputs changed. Supply its updated Dataset."
+            )
+        paths = (
+            _changed_paths(old["inputs"]["recordings"], cohort["inputs"]["recordings"])
+            if old
+            else set()
+        )
+        for subject, row in new_rows.items():
+            key = (name, subject)
+            changed = rows.get(subject) != row or not paths.isdisjoint(
+                _record_paths(row)
+            )
+            # Discovery options may affect processing even if their resolved paths coincide.
+            if old and old["dataset"]["options"] != cohort["dataset"]["options"]:
+                changed = True
+            if (supplied is None or name in updates) and (
+                changed or source.needs_submission(key)
+            ):
+                eligible.append(key)
+                if not changed:
+                    retries.append(key)
+            elif key in source.jobs:
+                job = source.jobs[key]
+                if job.get("validated"):
+                    read_attempt(source.tasks[key], row)
+                inherited.append(dict(job=job, task=str(source.tasks[key])))
+            elif not source.needs_submission(key):
+                unattempted.append(key)
+
+    revision = dict(
+        source=str(handle.directory),
+        selected=(
+            [name for name in datasets if name in updates]
+            if supplied is not None
+            else None
+        ),
+        eligible=eligible,
+        retries=retries,
+        unattempted=unattempted,
+        inherited=inherited,
+    )
+    # Identical requests on a given parent reconnect even after a lost sbatch reply.
+    digest = hashlib.sha256(
+        json.dumps([revision, cohorts], sort_keys=True).encode()
+    ).hexdigest()
+    pipeline.output_dir = handle.output_dir / "revisions" / digest
+    return dict(
+        version=1,
+        root=str(pipeline.output_dir),
+        run=uuid4().hex,
+        complete=False,
+        resume_unsubmitted=True,
+        centralized_logs=True,
+        cohorts=cohorts,
+        recipe=recipe,
+        config=state["config"],
+        contract=state["contract"],
+        resources=asdict(executor),
+        coordinator_options=state["coordinator_options"],
+        revision=revision,
+    )

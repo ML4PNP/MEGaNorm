@@ -190,12 +190,21 @@ def _collect_cohorts(pipeline, datasets, manifests, snapshot, root, executor, is
             frames.append(data)
             accepted = True
         except _NoUsableParticipants:
-            if pipeline.on_error == "raise" and not (
-                getattr(executor, "recovering", False)
-                and runner._last_report is not None
-                and runner._last_report[0]
-                .status.isin(["not_started", "cancelled"])
-                .all()
+            eligible = getattr(executor, "eligible", None)
+            retained = eligible is not None and not any(
+                (dataset.name, subject) in eligible
+                for subject in manifests[position].participant_id
+            )
+            if (
+                pipeline.on_error == "raise"
+                and not retained
+                and not (
+                    getattr(executor, "recovering", False)
+                    and runner._last_report is not None
+                    and runner._last_report[0]
+                    .status.isin(["not_started", "cancelled"])
+                    .all()
+                )
             ):
                 raise
         except Exception as error:

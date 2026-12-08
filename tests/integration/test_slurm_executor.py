@@ -205,9 +205,10 @@ if name == "sbatch":
         directory = Path(args[-1])
         (directory / "batch.sh").write_text(script)
         name = next(a.split("=",1)[1] for a in sys.argv if a.startswith("--job-name="))
-        jobs["1000"] = ["PENDING", name]
+        coordinator_id = str(1000 + len(jobs))
+        jobs[coordinator_id] = ["PENDING", name]
         store.write_text(json.dumps(jobs))
-        print("1000")
+        print(coordinator_id)
         sys.exit(0)
     task = Path(args[-1])
     record = json.loads(task.read_text())["record"]
@@ -552,6 +553,36 @@ result._provenance.validate(result.data,result.feature_names,result.data.columns
     assert blocking.recipe.to_dict() == result.recipe.to_dict()
     assert blocking.summary == result.summary
 
+    # Hand a revision to the same fake cluster, then terminate the submitting
+    # interpreter before the coordinator has run a single participant.
+    submit_revision = """
+import os, sys
+from pathlib import Path
+from meganorm.API import Dataset, SlurmExecutor
+root = Path(sys.argv[1])
+run = SlurmExecutor.open_run(root / "detached")
+hcp = Dataset(name="HCP", root=root / "HCP", task="rest", extension=".fif", device="MEGIN")
+next(hcp.root.rglob("*.fif")).touch()
+retry = run.resubmit(datasets=hcp)
+(root / "revision-path").write_text(str(retry.output_dir))
+os._exit(0)
+"""
+    subprocess.run(
+        [sys.executable, "-c", submit_revision, str(tmp_path)], check=True, timeout=120
+    )
+    revision = SlurmExecutor.open_run((tmp_path / "revision-path").read_text())
+    assert revision.status()["state"] == "PENDING"
+    assert len(json.loads((bin_dir / "jobs.json").read_text())) == 5
+    args = shlex.split((revision.directory / "batch.sh").read_text().splitlines()[-1])[
+        1:
+    ]
+    subprocess.run([args[0], "-c", start, *args[2:]], check=True, timeout=240)
+    revised = revision.collect()
+    pd.testing.assert_frame_equal(revised.data, result.data)
+    changed = revised.processing.job_id != result.processing.job_id
+    assert revised.processing.index[changed].tolist() == ["HCP::001"]
+    assert len(json.loads((bin_dir / "jobs.json").read_text())) == 6
+
 
 def test_detached_cancel_during_acceptance_and_interrupt_collect(
     setup_run, monkeypatch, tmp_path
@@ -723,3 +754,177 @@ def test_status_display_and_log_locations(setup_run, monkeypatch):
         Path(path).is_relative_to(run.log_dir)
         for path in run.collect().processing.scheduler_log
     )
+
+
+@pytest.fixture
+def partial_reference_run(setup_run, tmp_path, monkeypatch):
+    from meganorm.API._detached import coordinate
+
+    scheduler, _, pipe = setup_run
+    requests = []
+
+    def cluster(argv, **kwargs):
+        if "meganorm.API._detached" in kwargs.get("input", ""):
+            requests.append(argv)
+            return SimpleNamespace(
+                returncode=0, stdout=str(9000 + len(requests)), stderr=""
+            )
+        return scheduler.command(argv, **kwargs)
+
+    monkeypatch.setattr(executors, "_command", cluster)
+    cohorts = [dataset(tmp_path, name, count=2) for name in ("HCP", "NIMH", "Aston1")]
+    scheduler.states = ["COMPLETED"] * 4 + ["OUT_OF_MEMORY"] * 2
+    run = SlurmExecutor(dataset_wise=True).submit(pipe, cohorts)
+    coordinate(run.directory)
+
+    def finish(revision, expected):
+        before = len(scheduler.jobs)
+        coordinate(revision.directory)
+        records = [
+            json.loads(task.read_text())["record"]
+            for _, task, _ in list(scheduler.jobs.values())[before:]
+        ]
+        assert [(r["dataset"], r["participant_id"]) for r in records] == expected
+        return revision.collect()
+
+    return run, cohorts[-1], requests, finish
+
+
+def test_selective_block_revision(partial_reference_run):
+    run, aston, requests, finish = partial_reference_run
+    expected = [("Aston1", "000"), ("Aston1", "001")]
+    first = run.collect()
+    hcp_nimh = ["HCP::000", "HCP::001", "NIMH::000", "NIMH::001"]
+    assert first.data.index.tolist() == hcp_nimh
+    plain = run.resubmit()
+    finish(plain, expected)
+    for subject in ("000", "001"):
+        (aston.root / subject / "blocks.tsv").touch()
+    aston.options.update(
+        event_file_path=aston.root,
+        event_file_task="blocks",
+        event_file_ending=".tsv",
+        event_of_interest=1,
+    )
+    reopened = SlurmExecutor.open_run(run.output_dir)
+    retry = reopened.resubmit(datasets=[aston])
+    assert reopened.resubmit(datasets=aston) == retry
+    assert len(requests) == 3
+    combined = finish(retry, expected)
+    assert combined.data.index.tolist() == hcp_nimh + ["Aston1::000", "Aston1::001"]
+    pd.testing.assert_frame_equal(first.data, combined.data.loc[hcp_nimh])
+    assert combined.processing.status.eq("success").all()
+    combined._provenance.validate(
+        combined.data, combined.feature_names, combined.data.columns
+    )
+    assert run.collect().processing.status.eq("failed").sum() == 2
+
+    # A different block invalidates both previously successful Aston1 attempts.
+    aston.options["event_of_interest"] = 2
+    updated = retry.resubmit(datasets=aston)
+    result = finish(updated, expected)
+    assert result.manifest[
+        result.manifest.dataset == "Aston1"
+    ].event_of_interest.tolist() == ["2", "2"]
+    clean = updated.resubmit()
+    finish(clean, [])
+
+
+def test_add_cohort_preserves_omitted_failures(partial_reference_run, tmp_path):
+    run, _, _, finish = partial_reference_run
+    hcp_nimh = run.collect().data.index.tolist()
+
+    extra = dataset(tmp_path, "New", count=2)
+    extension = run.resubmit(datasets=extra)
+    result = finish(extension, [("New", "000"), ("New", "001")])
+    assert result.data.index.tolist() == hcp_nimh + ["New::000", "New::001"]
+    assert result.processing.loc["Aston1::000", "status"] == "failed"
+    nested = extension.resubmit()
+    finish(nested, [("Aston1", "000"), ("Aston1", "001")])
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from meganorm.API import SlurmExecutor; import sys; "
+            "r=SlurmExecutor.open_run(sys.argv[1]); "
+            "assert r.collect().data.index.tolist()==sys.argv[2:]",
+            str(extension.output_dir),
+            *result.data.index,
+        ],
+        check=True,
+        timeout=120,
+    )
+
+
+def test_update_participant_inputs_and_membership(partial_reference_run):
+    run, aston, requests, finish = partial_reference_run
+    updated = run.resubmit()
+    finish(updated, [("Aston1", "000"), ("Aston1", "001")])
+
+    (aston.root / "000/000_rest.fif").write_bytes(b"changed")
+    (aston.root / "002").mkdir()
+    (aston.root / "002/002_rest.fif").touch()
+    with aston.demographics.open("a") as stream:
+        stream.write("002\t31\tF\tA\n")
+    expanded = updated.resubmit(datasets=aston)
+    result = finish(expanded, [("Aston1", "000"), ("Aston1", "002")])
+    assert result.data.index[-1] == "Aston1::002"
+    before = len(requests)
+    (aston.root / "002/002_rest.fif").unlink()
+    with pytest.raises(ValueError, match="Aston1.*missing.*002"):
+        expanded.resubmit(datasets=aston)
+    assert len(requests) == before
+
+
+def test_revision_reconciles_lost_ack_and_preserves_cancellations(
+    setup_run, monkeypatch
+):
+    from meganorm.API._detached import coordinate
+    from meganorm.API._slurm_run import output_lock
+
+    scheduler, cohorts, pipe = setup_run
+    requests = []
+    visible = False
+
+    def cluster(argv, **kwargs):
+        if "meganorm.API._detached" in kwargs.get("input", ""):
+            name = next(a.split("=", 1)[1] for a in argv if a.startswith("--job-name="))
+            requests.append(name)
+            if len(requests) > 1:
+                raise executors.CoordinationError("Lost coordinator reply")
+            return SimpleNamespace(returncode=0, stdout="9000", stderr="")
+        if "--name" in argv and argv[argv.index("--name") + 1] == requests[-1]:
+            return SimpleNamespace(
+                returncode=0,
+                stdout=f"9001|{requests[-1]}" if visible else "",
+                stderr="",
+            )
+        return scheduler.command(argv, **kwargs)
+
+    monkeypatch.setattr(executors, "_command", cluster)
+    scheduler.states = ["COMPLETED", "OUT_OF_MEMORY", "CANCELLED", "COMPLETED"]
+    run = SlurmExecutor().submit(pipe, cohorts)
+    coordinate(run.directory)
+    with (
+        output_lock(run.output_dir),
+        pytest.raises(executors.CoordinationError, match="Another pipeline"),
+    ):
+        run.resubmit()
+    with pytest.raises(executors.CoordinationError, match="Unconfirmed"):
+        run.resubmit()
+    visible = True
+    retry = run.resubmit()
+    assert len(requests) == 2
+
+    # Lose the participant acknowledgement after SLURM accepts the one eligible job.
+    scheduler.uncertain = True
+    with pytest.raises(executors.CoordinationError, match="Lost reply"):
+        coordinate(retry.directory)
+    pipeline = Pipeline(config=pipe.config, output_dir=retry.output_dir)
+    pipeline.rerun()
+    assert len(scheduler.jobs) == 5
+    record = json.loads(scheduler.jobs["5"][1].read_text())["record"]
+    assert (record["dataset"], record["participant_id"]) == ("two", "000")
+    result = SlurmExecutor.open_run(retry.output_dir).collect()
+    assert result.processing.loc["one::001", "status"] == "cancelled"
+    assert result.data.index.tolist() == ["one::000", "two::000", "two::001"]
