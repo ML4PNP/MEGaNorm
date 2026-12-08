@@ -23,6 +23,8 @@ logger = logging.getLogger(__name__)
 
 
 # Constants for tSSS
+_TSSS_DURATION = 10.0
+_TSSS_CORRELATION = 0.98
 _FRAME = {1: "meg", 4: "head"}
 _REQUIRED = ("origin", "int_order", "ext_order", "frame")
 
@@ -857,6 +859,7 @@ def preprocess(
                 empty_room_recording_temp,
                 device,
                 Head_movement_limit_from_mean=Head_movement_limit_from_mean,
+                apply_temporal_sss=apply_environmental_noise_correction,
             )
         except Exception as e:
             logger.warning(f"Head motion correction failed: {e}")
@@ -1295,8 +1298,8 @@ def apply_tsss(
     cross_talk_path=None,
     calibration_path=None,
     empty_room_record=None,
-    st_duration=10.0,
-    st_correlation=0.98,
+    st_duration=_TSSS_DURATION,
+    st_correlation=_TSSS_CORRELATION,
 ):
     """
     Apply temporal Signal Space Separation (tSSS) to MEG data with optional
@@ -1614,7 +1617,12 @@ def _chpi_usable(data, device):
 
 
 def head_motion_correction(
-    data, empty_room_recording, device, Head_movement_limit_from_mean=0.0015
+    data,
+    empty_room_recording,
+    device,
+    Head_movement_limit_from_mean=0.0015,
+    *,
+    apply_temporal_sss=False,
 ):
     """
     Perform head-motion–correction.
@@ -1637,6 +1645,9 @@ def head_motion_correction(
         Threshold (in meters) for annotating excessive head movement.
         Time segments where the head position deviates from the mean
         position by more than this value will be annotated.
+
+    apply_temporal_sss : bool, default=False
+        Include temporal SSS in the MEGIN movement-compensation pass.
 
     Returns
     -------
@@ -1665,11 +1676,12 @@ def head_motion_correction(
         chpi_locs = mne.chpi.compute_chpi_locs(data.info, chpi_amplitudes)
         head_pos = mne.chpi.compute_head_pos(data.info, chpi_locs, verbose=False)
 
+        st_duration = _TSSS_DURATION if apply_temporal_sss else None
         data = mne.preprocessing.maxwell_filter(
             data,
             head_pos=head_pos,
-            cross_talk=None,
-            calibration=None,
+            st_duration=st_duration,
+            st_correlation=_TSSS_CORRELATION,
         )
 
         logger.info(
@@ -1684,8 +1696,8 @@ def head_motion_correction(
             empty_room_recording = mne.preprocessing.maxwell_filter(
                 empty_room_recording,
                 head_pos=head_pos,  # head_pos must match the rs-data
-                cross_talk=None,
-                calibration=None,
+                st_duration=st_duration,
+                st_correlation=_TSSS_CORRELATION,
             )
 
     # Head-position extraction differs by vendor.
@@ -1810,8 +1822,6 @@ def remove_environmental_noise(
         data, empty_room_recording = apply_tsss(
             data,
             empty_room_record=empty_room_recording,
-            st_duration=10.0,
-            st_correlation=0.98,
         )
 
     if device != "MEGIN":

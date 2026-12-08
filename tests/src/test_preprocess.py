@@ -1088,3 +1088,33 @@ def test_import_preserves_application_warning_visibility():
         check=True,
     )
     assert "RuntimeWarning: scientific-warning-probe" in result.stderr
+
+
+@pytest.mark.parametrize("temporal", [False, True])
+def test_megin_motion_and_tsss_share_one_maxwell_pass(monkeypatch, temporal):
+    raw = SimpleNamespace(info={})
+    head_pos = object()
+    calls = []
+
+    monkeypatch.setattr(preprocess_module, "_chpi_usable", lambda *a, **k: True)
+    monkeypatch.setattr(mne.chpi, "compute_chpi_amplitudes", lambda raw: [])
+    monkeypatch.setattr(mne.chpi, "compute_chpi_locs", lambda info, amps: [])
+    monkeypatch.setattr(mne.chpi, "compute_head_pos", lambda *a, **k: head_pos)
+
+    def maxwell(raw, *, head_pos, st_duration, st_correlation):
+        calls.append((head_pos, st_duration, st_correlation))
+        max_st = {}
+        if st_duration is not None:
+            max_st = {"buflen": st_duration, "subspcorr": st_correlation}
+        raw.info["proc_history"] = [
+            {"max_info": {"sss_info": {"in_order": 8}, "max_st": max_st}}
+        ]
+        return raw
+
+    monkeypatch.setattr(mne.preprocessing, "maxwell_filter", maxwell)
+    processed, _, _ = preprocess_module.head_motion_correction(
+        raw, None, "MEGIN", apply_temporal_sss=temporal
+    )
+    if temporal:
+        preprocess_module.apply_tsss(processed)
+    assert calls == [(head_pos, 10.0 if temporal else None, 0.98)]
