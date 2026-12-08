@@ -18,6 +18,7 @@ import time as clock
 from uuid import uuid4
 from urllib.parse import quote
 
+from ._slurm_layout import participant_dir, arm_launch
 from ._processing import WorkerFailure
 from ._worker import prepare_task, read_attempt, _write_json
 from meganorm.utils.parallel import _slurm_job_id, _slurm_state, _FAILED_STATES
@@ -192,7 +193,10 @@ def _query(argv):
 class _SlurmRun(Executor):
     """One coordinator under the output-directory lock."""
 
-    def __init__(self, resources, directory, recovering, *, log_dir=None):
+    def __init__(
+        self, resources, directory, recovering, *, log_dir=None, generation=None
+    ):
+        self.generation = generation
         self.log_dir = log_dir
         self.progress_observer = None
         self.submission_guard = nullcontext
@@ -212,8 +216,11 @@ class _SlurmRun(Executor):
         self.jobs = {}
         self.tasks = {}
         self.active = set()
-        for path in directory.glob("*/*/job.json"):
+        pattern = "participants/*/*/job.json" if generation else "*/*/job.json"
+        for path in directory.glob(pattern):
             job = json.loads(path.read_text())
+            if generation and job.get("generation") != generation:
+                continue
             key = tuple(job["key"])
             if key not in self.jobs or self.jobs[key]["number"] < job["number"]:
                 self.jobs[key] = job
@@ -282,21 +289,46 @@ class _SlurmRun(Executor):
         self.original_jobs.discard(key)
         self.missing.pop(key, None)
         number = self.jobs.get(key, {}).get("number", 0) + 1
-        group = hashlib.sha256(json.dumps(key).encode()).hexdigest()
-        task = prepare_task(self.directory / group, info, config_path=config_path)
-        logs = self._attempt_logs(task, key, number)
+        launch = []
+        if self.generation:
+            token = uuid4().hex
+            name = "mgn-" + token
+            logs = participant_dir(self.log_dir, key)
+            logs.mkdir(parents=True, exist_ok=True)
+            directory = participant_dir(self.directory / "participants", key)
+            launch = arm_launch(
+                directory,
+                token,
+                logs / "stdout.log",
+                logs / "stderr.log",
+                participant=True,
+            )
+            task = prepare_task(
+                directory, info, config_path=config_path, token=token, logs=logs
+            )
+            task.with_name("result.json").unlink(missing_ok=True)
+            for filename in ("stderr.log", "stdout.log", "error.log"):
+                link = directory / filename
+                if not link.is_symlink():
+                    link.symlink_to(logs / filename)
+        else:
+            group = hashlib.sha256(json.dumps(key).encode()).hexdigest()
+            task = prepare_task(self.directory / group, info, config_path=config_path)
+            logs = self._attempt_logs(task, key, number)
+            name = "mgn-" + task.parent.name
         self.tasks[key] = task
         resources = self.resources
         self.jobs[key] = dict(
             key=key,
             scheduler_log=str(logs / "stderr.log"),
+            name=name,
+            generation=self.generation,
             number=number,
             resources=asdict(resources),
             started=clock.strftime("%Y-%m-%dT%H:%M:%S"),
             id=None,
         )
         self.save(key, state="SUBMITTING")
-        name = "mgn-" + task.parent.name
         log_dir = str(logs).replace("%", "%%")
         argv = [
             "sbatch",
@@ -309,8 +341,12 @@ class _SlurmRun(Executor):
             f"--cpus-per-task={resources.cpus_per_task}",
             f"--mem={resources.memory}",
             f"--time={resources.time}",
-            f"--output={log_dir}/stdout.log",
-            f"--error={log_dir}/stderr.log",
+            (
+                "--output=/dev/null"
+                if self.generation
+                else f"--output={log_dir}/stdout.log"
+            ),
+            "--error=/dev/null" if self.generation else f"--error={log_dir}/stderr.log",
         ]
         for label in ("partition", "account"):
             if value := getattr(resources, label):
@@ -320,7 +356,9 @@ class _SlurmRun(Executor):
             + f"export OMP_NUM_THREADS={resources.cpus_per_task} "
             f"OPENBLAS_NUM_THREADS={resources.cpus_per_task} MKL_NUM_THREADS={resources.cpus_per_task} NUMEXPR_NUM_THREADS={resources.cpus_per_task}\n"
             + "exec "
-            + shlex.join([sys.executable, "-m", "meganorm.API._worker", str(task)])
+            + shlex.join(
+                [*launch, sys.executable, "-m", "meganorm.API._worker", str(task)]
+            )
             + "\n"
         )
         for attempt in range(_MISSING_LIMIT):
@@ -363,7 +401,7 @@ class _SlurmRun(Executor):
             job = self.jobs[key]
             if job["id"] is not None:
                 continue
-            name = "mgn-" + self.tasks[key].parent.name
+            name = job.get("name", "mgn-" + self.tasks[key].parent.name)
             lines = _query(
                 [
                     "sacct",
@@ -407,7 +445,9 @@ class _SlurmRun(Executor):
                 if len(fields) < 2 or fields[0] not in batch or not fields[1].strip():
                     continue
                 key = batch[fields[0]]
-                if len(fields) < 3 or fields[2] != "mgn-" + self.tasks[key].parent.name:
+                if len(fields) < 3 or fields[2] != self.jobs[key].get(
+                    "name", "mgn-" + self.tasks[key].parent.name
+                ):
                     continue
                 seen.add(key)
                 state = _slurm_state(fields[1])
@@ -465,12 +505,16 @@ class _SlurmRun(Executor):
         if key in self.jobs and key not in self.inherited:
             self.save(key, validated=accepted)
 
+    def publication_registry(self, info):
+        key = (info["dataset"], info["participant_id"])
+        return participant_dir(self.directory / "participants", key) / "published.json"
+
     def diagnostics(self, info):
         key = (info["dataset"], info["participant_id"])
         job = self.jobs.get(key)
         if not job:
             return {}
-        return dict(
+        diagnostics = dict(
             job_id=job["id"],
             attempt=job["number"],
             scheduler_state=job["state"],
@@ -478,6 +522,14 @@ class _SlurmRun(Executor):
                 "scheduler_log", str(self.tasks[key].with_name("stderr.log"))
             ),
         )
+
+        if self.generation:
+            logs = participant_dir(self.log_dir, key)
+            processing = logs / "processing.log"
+            diagnostics["log_path"] = str(
+                processing if processing.exists() else logs / "stderr.log"
+            )
+        return diagnostics
 
     def needs_submission(self, key):
         if self.eligible is not None and key not in self.eligible:

@@ -3,6 +3,8 @@
 import argparse
 import hashlib
 import json
+import os
+import shutil
 import traceback
 from pathlib import Path
 from uuid import uuid4
@@ -31,10 +33,12 @@ def _validate_subject(subject):
         raise ValueError("Expected a single participant identifier.")
 
 
-def prepare_task(run_dir, info, *, config_path):
+def prepare_task(run_dir, info, *, config_path, token=None, logs=None):
     """Create an independent attempt inside the caller's run directory."""
     _validate_subject(info["participant_id"])
-    directory = Path(run_dir).resolve() / uuid4().hex
+    directory = Path(run_dir).resolve()
+    if token is None:
+        directory /= uuid4().hex
     config_path = Path(config_path).resolve(strict=True)
     record = {
         key: info[key]
@@ -59,7 +63,9 @@ def prepare_task(run_dir, info, *, config_path):
         config_sha256=_digest(config_path),
         record=record,
     )
-    directory.mkdir(parents=True, exist_ok=False)
+    if token is not None:
+        task.update(token=token, logs=str(logs))
+    directory.mkdir(parents=True, exist_ok=token is not None)
     path = directory / "task.json"
     _write_json(path, task)
     return path
@@ -88,6 +94,25 @@ def execute_task(path):
     path = Path(path).resolve()
     task = _read_task(path)
     directory = path.parent
+    if "token" in task:
+        expected = os.environ.get("MEGANORM_WORKER_TOKEN", task["token"])
+        if expected != task["token"]:
+            raise ValueError("Superseded SLURM worker.")
+        started = directory / "started"
+        if started.exists() and started.read_text() == expected:
+            raise ValueError("Duplicate worker launch.")
+        started.write_text(expected)
+        logs = Path(task["logs"])
+        (logs / "error.log").unlink(missing_ok=True)
+        (logs / "processing.log").write_text("")
+        (directory / "result.json").unlink(missing_ok=True)
+        if (directory / "Features").exists():
+            shutil.rmtree(directory / "Features")
+        summary = directory / "Features" / "Saved_outputs" / "log_summary"
+        summary.mkdir(parents=True)
+        (summary / f"subject_{task['record']['participant_id']}_report.log").symlink_to(
+            logs / "processing.log"
+        )
     info = task["record"]
     subject = info["participant_id"]
     feature = _feature_path(directory, subject)
@@ -144,7 +169,18 @@ def read_attempt(path, info):
     return feature
 
 
-def publish_attempt(path, feature, temp_dir):
+def registered_products(registry, features_root):
+    if not registry.exists():
+        return set()
+    products = {Path(value) for value in json.loads(registry.read_text())}
+    if any(
+        not path.parent.resolve().is_relative_to(features_root) for path in products
+    ):
+        raise ValueError("Invalid path in participant publication record.")
+    return products
+
+
+def publish_attempt(path, feature, temp_dir, *, registry=None, features_root=None):
     """Expose validated participant products in the cohort output layout."""
     saved = feature.parent.parent / "Saved_outputs"
     subject = feature.stem
@@ -153,15 +189,41 @@ def publish_attempt(path, feature, temp_dir):
     temp_dir = Path(temp_dir)
     temp_dir.mkdir(parents=True, exist_ok=True)
     owner = temp_dir / ".attempts" / subject
-    outputs = [(path, owner)]
+    outputs = [] if registry is not None else [(path, owner)]
     outputs += [
         (p, temp_dir.parent / p.relative_to(saved.parent))
         for p in sorted(saved.rglob("*"))
         if p.is_file()
     ]
     outputs.append((feature, temp_dir / feature.name))
+    previous = registered_products(registry, features_root) if registry else set()
     for source, target in outputs:
         target.parent.mkdir(parents=True, exist_ok=True)
+        if registry is not None:
+            if not target.parent.resolve().is_relative_to(features_root):
+                raise ValueError(
+                    "Participant output is outside the managed Features directory."
+                )
+            if target.is_file() and target.samefile(source):
+                continue
+            if target.exists() and target not in previous:
+                legacy = (
+                    owner.is_symlink()
+                    and target.is_symlink()
+                    and target.readlink().is_relative_to(owner.readlink().parent)
+                )
+                if not legacy:
+                    raise FileExistsError(
+                        f"Participant output already exists: {target}"
+                    )
+            temporary = target.with_name(target.name + ".publishing")
+            temporary.unlink(missing_ok=True)
+            if source == path or source.is_symlink():
+                temporary.symlink_to(source.resolve())
+            else:
+                os.link(source, temporary)
+            temporary.replace(target)
+            continue
         try:
             target.symlink_to(source)
         except FileExistsError:
@@ -169,6 +231,13 @@ def publish_attempt(path, feature, temp_dir):
                 raise FileExistsError(
                     f"Participant output already exists: {target}"
                 ) from None
+
+    if registry is not None:
+        current = {target for _, target in outputs}
+        for stale in previous - current:
+            Path(stale).unlink(missing_ok=True)
+        registry.parent.mkdir(parents=True, exist_ok=True)
+        _write_json(registry, sorted(map(str, current)))
 
 
 if __name__ == "__main__":

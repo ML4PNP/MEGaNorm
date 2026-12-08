@@ -222,7 +222,19 @@ class Pipeline:
 
         if isinstance(executor, _SlurmRun) and executor.recovering:
             return
-        self._reset_outputs(datasets, manifest)
+        if not (
+            isinstance(executor, _SlurmRun)
+            and executor.generation
+            and executor.eligible is not None
+        ):
+            self._reset_outputs(datasets, manifest)
+        else:
+            # Aggregates describe only the current extraction, including an all-failed cohort.
+            for filename in (
+                "Features/all_features.csv",
+                "features_with_demographics.csv",
+            ):
+                (self.output_dir / filename).unlink(missing_ok=True)
         if isinstance(executor, _SlurmRun):
             if executor.initial_state is not None:
                 from ._worker import _write_json
@@ -232,7 +244,11 @@ class Pipeline:
                     executor.directory.parent / "current.json", executor.initial_state
                 )
                 if executor.initial_state.get("detached"):
-                    (executor.directory / "prepared").touch()
+                    from ._slurm_layout import control_file
+
+                    control_file(
+                        executor.directory, executor.generation, "prepared"
+                    ).touch()
                 executor.initial_state = None
         else:
             (self.output_dir / ".meganorm-slurm" / "current.json").unlink(
@@ -597,7 +613,20 @@ class Pipeline:
                             self._contract.validate_features(frame, names)
                         if attempt is not None:
                             try:
-                                publish_attempt(attempt, path, temp)
+                                if (
+                                    isinstance(backend, _SlurmRun)
+                                    and backend.generation
+                                ):
+                                    publish_attempt(
+                                        attempt,
+                                        path,
+                                        temp,
+                                        registry=backend.publication_registry(info),
+                                        features_root=backend.directory.parent.parent
+                                        / "Features",
+                                    )
+                                else:
+                                    publish_attempt(attempt, path, temp)
                             except OSError as error:
                                 if isinstance(backend, _SlurmRun):
                                     raise CoordinationError(
@@ -620,6 +649,18 @@ class Pipeline:
                                     "Previously accepted participant output failed validation."
                                 ) from error
                             backend.outcome(info, False)
+                            if backend.generation:
+                                registry = backend.publication_registry(info)
+                                if registry.exists():
+                                    from ._worker import registered_products
+
+                                    for product in registered_products(
+                                        registry,
+                                        backend.directory.parent.parent / "Features",
+                                    ):
+                                        product.unlink(missing_ok=True)
+                                    registry.unlink()
+                                (temp / f"{participant}.csv").unlink(missing_ok=True)
                         if isinstance(error, WorkerFailure):
                             row["log_path"] = str(error.log_path)
                         row.update(

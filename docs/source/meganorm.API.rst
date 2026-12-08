@@ -89,10 +89,12 @@ In a fresh kernel, supply just the output directory:
 
 In a notebook, ``run.status()`` displays the coordinator job ID and state above
 a table of per-dataset counts and totals. ``print(run.status())`` gives a text
-table. Use ``run.log_dir`` to find the logs. New runs keep coordinator output
-and participant logs under ``<output_dir>/logs/<run-id>/``, with separate
-dataset, participant and attempt folders. Existing runs use their original
-log locations. A completed coordinator can have participant
+table. The Reused column counts validated participants carried forward.
+Coordinator output is in ``<output_dir>/logs/coordinator.out`` and
+``coordinator.err``. Each participant has one log directory, for example
+``<output_dir>/logs/Aston1/sub-ast1_001/``. Previous logs stay readable while
+a replacement is queued. Starting that job replaces its logs. A completed
+coordinator can have participant
 failures. Inspect ``features.processing`` for individual outcomes.
 Interrupting ``collect()`` stops the wait and you can collect again later.
 Use ``run.cancel()`` to stop further submissions and request cancellation of
@@ -115,23 +117,27 @@ to append a cohort.
 .. code-block:: python
 
    run = SlurmExecutor.open_run(work / "reference_features")
-   retry = run.resubmit()  # retry using saved settings
-   # Or, to correct only Aston1:
-   # retry = run.resubmit(datasets=[aston_updated])
-   print(retry.output_dir)  # save this path before closing the kernel
+   run.resubmit()  # retry eligible participants using the latest accepted settings
+   print(run.status())
+   features = run.collect()
 
-Once the call returns, SLURM owns the revision. In a fresh kernel, pass the
-printed path to ``SlurmExecutor.open_run()`` and call ``collect()``. The original
-output directory still opens the original run. Repeating an identical request
-on the same parent reconnects to its revision. To retry failures from that
-revision, call ``retry.resubmit()``.
+To correct a cohort, use ``run.resubmit(datasets=[aston_updated])``. Passing the
+full dataset list checks all supplied cohorts. An unchanged, validated
+participant keeps its features and logs. A changed rest block invalidates
+features for the affected participants. Missing previously registered
+participants stop the update. A new cohort is appended to the combined result.
 
-The combined result keeps original cohort order and appends new cohorts in
-the order supplied. An updated cohort is rediscovered. A changed rest block
-requires new features for its participants, and a changed recording requires
-new features for its participant. Missing previously recorded participants
-stop submission. Keep the parent run directories and shared inputs available.
-Revisions reference the validated participant outputs in those directories.
+Once submission returns, you can close the kernel. Reopen the **same output
+directory** to monitor or collect. Both ``run`` and ``retry = run.resubmit()``
+refer to the current run. Repeating an active repair reconnects to its
+coordinator. After it finishes, the same request retries remaining eligible
+failures. A fully successful, unchanged run needs no scheduler jobs.
+
+For an older run, open the original directory. MEGaNorm follows the recorded
+parent-child relationships to the latest unambiguous revision and uses its
+accepted settings. Keep the legacy directories on disk because validated
+outputs can still reference them. If several branches compete, the error lists
+their output directories so you can select the intended scientific state.
 
 .. automodule:: meganorm.API.datasets
    :members: Dataset

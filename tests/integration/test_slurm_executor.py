@@ -29,6 +29,11 @@ class Scheduler:
         monkeypatch.setattr(executors, "_POLL", 0)
         monkeypatch.setattr(SlurmExecutor, "check_environment", lambda self: None)
 
+    def name(self, job):
+        return next(
+            a.split("=", 1)[1] for a in self.jobs[job][2] if a.startswith("--job-name=")
+        )
+
     def command(self, argv, **kwargs):
         result = SimpleNamespace(returncode=0, stdout="", stderr="")
         if argv[0] == "sbatch":
@@ -42,7 +47,10 @@ class Scheduler:
             state = self.states.pop(0) if self.states else "COMPLETED"
             self.jobs[job] = (state, path, argv)
             if state == "COMPLETED":
-                execute_task(path)
+                try:
+                    execute_task(path)
+                except ValueError:
+                    self.jobs[job] = ("FAILED", path, argv)
             result.stdout = job + ";cluster"
             if self.uncertain:
                 self.uncertain = False
@@ -53,14 +61,16 @@ class Scheduler:
                 result.stdout = "".join(
                     f"{j}|{name}\n"
                     for j, (_, p, _) in self.jobs.items()
-                    if name == "mgn-" + p.parent.name
+                    if name == self.name(j)
                 )
             elif self.hide_once:
                 self.hide_once = False
             else:
                 ids = argv[argv.index("--jobs") + 1].split(",")
+                if any(j not in self.jobs for j in ids):
+                    return result
                 result.stdout = "".join(
-                    f"{j}|{'RUNNING' if j in self.running else self.jobs[j][0]}|mgn-{self.jobs[j][1].parent.name}\n"
+                    f"{j}|{'RUNNING' if j in self.running else self.jobs[j][0]}|{self.name(j)}\n"
                     for j in reversed(ids)
                 )
         elif argv[0] == "scancel":
@@ -219,7 +229,7 @@ if name == "sbatch":
         with task.with_name("stderr.log").open("w") as err:
             code = subprocess.run(["sh"], input=script, text=True, stderr=err, stdout=err).returncode
         state = "FAILED" if code else "COMPLETED"
-    jobs[job_id] = [state, "mgn-" + task.parent.name]
+    jobs[job_id] = [state, next(a.split("=",1)[1] for a in sys.argv if a.startswith("--job-name="))]
     store.write_text(json.dumps(jobs))
     print(job_id)
 elif name == "sacct":
@@ -499,7 +509,7 @@ os._exit(0)
     # The scheduler now starts its saved batch script. Only the polling interval
     # and window are shortened in this fresh coordinator interpreter.
     args = shlex.split((run.directory / "batch.sh").read_text().splitlines()[-1])[1:]
-    assert args[:3] == [sys.executable, "-m", "meganorm.API._detached"]
+    assert args[-4:-1] == [sys.executable, "-m", "meganorm.API._detached"]
     start = """import sys,runpy
 from meganorm.API import executors
 executors._MAX_IN_FLIGHT=2
@@ -525,7 +535,9 @@ result._provenance.validate(result.data,result.feature_names,result.data.columns
             while not (tmp_path / "collecting").exists():
                 assert collector.poll() is None and time.monotonic() < until
                 time.sleep(0.1)
-            subprocess.run([args[0], "-c", start, *args[2:]], check=True, timeout=240)
+            subprocess.run(
+                [*args[:-3], "-c", start, *args[-2:]], check=True, timeout=240
+            )
             assert collector.wait(timeout=90) == 0
         finally:
             if collector.poll() is None:
@@ -564,19 +576,19 @@ run = SlurmExecutor.open_run(root / "detached")
 hcp = Dataset(name="HCP", root=root / "HCP", task="rest", extension=".fif", device="MEGIN")
 next(hcp.root.rglob("*.fif")).touch()
 retry = run.resubmit(datasets=hcp)
-(root / "revision-path").write_text(str(retry.output_dir))
+assert retry.output_dir == root / "detached"
 os._exit(0)
 """
     subprocess.run(
         [sys.executable, "-c", submit_revision, str(tmp_path)], check=True, timeout=120
     )
-    revision = SlurmExecutor.open_run((tmp_path / "revision-path").read_text())
+    revision = SlurmExecutor.open_run(tmp_path / "detached")
     assert revision.status()["state"] == "PENDING"
     assert len(json.loads((bin_dir / "jobs.json").read_text())) == 5
     args = shlex.split((revision.directory / "batch.sh").read_text().splitlines()[-1])[
         1:
     ]
-    subprocess.run([args[0], "-c", start, *args[2:]], check=True, timeout=240)
+    subprocess.run([*args[:-3], "-c", start, *args[-2:]], check=True, timeout=240)
     revised = revision.collect()
     pd.testing.assert_frame_equal(revised.data, result.data)
     changed = revised.processing.job_id != result.processing.job_id
@@ -741,15 +753,13 @@ def test_status_display_and_log_locations(setup_run, monkeypatch):
             word in display for word in ("COMPLETED", "9001", "one", "two", "Total")
         )
         assert str(pipe.output_dir) not in display
-    assert run.log_dir == pipe.output_dir / "logs" / run.directory.name
-    assert f"--error={run.log_dir}/coordinator.err" in requests[0]
+    assert run.log_dir == pipe.output_dir / "logs"
+    assert "--error=/dev/null" in requests[0]
     for argv in requests[1:]:
-        log = Path(next(a.split("=", 1)[1] for a in argv if a.startswith("--error=")))
-        attempt = Path(
-            next(a.split("=", 1)[1] for a in argv if a.startswith("--chdir="))
-        )
-        assert log.is_relative_to(run.log_dir) and log.parent.is_dir()
-        assert (attempt / "stderr.log").resolve() == log
+        task = Path(next(a.split("=", 1)[1] for a in argv if a.startswith("--chdir=")))
+        record = json.loads((task / "task.json").read_text())["record"]
+        log = run.log_dir / record["dataset"] / record["participant_id"] / "stderr.log"
+        assert log.parent.is_dir() and (task / "stderr.log").resolve() == log
     assert all(
         Path(path).is_relative_to(run.log_dir)
         for path in run.collect().processing.scheduler_log
@@ -768,6 +778,20 @@ def partial_reference_run(setup_run, tmp_path, monkeypatch):
             requests.append(argv)
             return SimpleNamespace(
                 returncode=0, stdout=str(9000 + len(requests)), stderr=""
+            )
+        if (
+            argv[0] == "sacct"
+            and "--jobs" in argv
+            and (job := argv[argv.index("--jobs") + 1]).isdigit()
+            and int(job) > 9000
+        ):
+            name = next(
+                a.split("=", 1)[1]
+                for a in requests[int(job) - 9001]
+                if a.startswith("--job-name=")
+            )
+            return SimpleNamespace(
+                returncode=0, stdout=f"{job}|PENDING|{name}", stderr=""
             )
         return scheduler.command(argv, **kwargs)
 
@@ -817,7 +841,7 @@ def test_selective_block_revision(partial_reference_run):
     combined._provenance.validate(
         combined.data, combined.feature_names, combined.data.columns
     )
-    assert run.collect().processing.status.eq("failed").sum() == 2
+    assert run.collect().processing.status.eq("success").all()
 
     # A different block invalidates both previously successful Aston1 attempts.
     aston.options["event_of_interest"] = 2
@@ -826,8 +850,8 @@ def test_selective_block_revision(partial_reference_run):
     assert result.manifest[
         result.manifest.dataset == "Aston1"
     ].event_of_interest.tolist() == ["2", "2"]
-    clean = updated.resubmit()
-    finish(clean, [])
+    with pytest.warns(UserWarning, match="No eligible"):
+        assert updated.resubmit() == run
 
 
 def test_add_cohort_preserves_omitted_failures(partial_reference_run, tmp_path):
@@ -848,8 +872,8 @@ def test_add_cohort_preserves_omitted_failures(partial_reference_run, tmp_path):
             "from meganorm.API import SlurmExecutor; import sys; "
             "r=SlurmExecutor.open_run(sys.argv[1]); "
             "assert r.collect().data.index.tolist()==sys.argv[2:]",
-            str(extension.output_dir),
-            *result.data.index,
+            str(run.output_dir),
+            *nested.collect().data.index,
         ],
         check=True,
         timeout=120,
@@ -928,3 +952,273 @@ def test_revision_reconciles_lost_ack_and_preserves_cancellations(
     result = SlurmExecutor.open_run(retry.output_dir).collect()
     assert result.processing.loc["one::001", "status"] == "cancelled"
     assert result.data.index.tolist() == ["one::000", "two::000", "two::001"]
+
+
+def test_repeated_in_place_repairs(partial_reference_run, monkeypatch):
+    from meganorm.API._detached import coordinate
+    from meganorm.API import pipeline
+
+    run, aston, requests, _ = partial_reference_run
+    scheduler = []
+    command = executors._command
+    failing = True
+    extract = pipeline.process_participant
+
+    def worker_with_failure(info, **kwargs):
+        if failing and info["dataset"] == "Aston1":
+            raise ValueError("unsuitable preprocessing")
+        extract(info, **kwargs)
+
+    def cluster(argv, **kwargs):
+        script = kwargs.get("input", "")
+        if argv[0] == "sbatch" and "meganorm.API._worker" in script:
+            path = Path(shlex.split(script.splitlines()[-1])[-1])
+            record = json.loads(path.read_text())["record"]
+            logs = run.log_dir / record["dataset"] / record["participant_id"]
+            scheduler.append((record["dataset"], record["participant_id"]))
+            # Run the actual batch prologue to model SLURM starting the worker.
+            launcher = shlex.split(script.splitlines()[-1])[1:-4]
+            subprocess.run(
+                [*launcher, "/bin/sh", "-c", "echo current; echo current >&2"],
+                check=True,
+            )
+        return command(argv, **kwargs)
+
+    monkeypatch.setattr(executors, "_command", cluster)
+    monkeypatch.setattr(pipeline, "process_participant", worker_with_failure)
+    baseline = run.collect()
+    hcp = Path(baseline.processing.loc["HCP::000", "feature_path"])
+    hcp_log = run.log_dir / "HCP/000/stdout.log"
+    hcp_log.write_text("original")
+    stats = (hcp.stat().st_ino, hcp.stat().st_mtime_ns, hcp_log.stat().st_mtime_ns)
+    for repair in range(3):
+        failing = repair < 2
+        old = run.log_dir / "Aston1/000/stderr.log"
+        old.write_text("previous failure")
+        retry = run.resubmit()
+        assert retry == run and old.read_text() == "previous failure"
+        assert run.resubmit() == run
+        assert run.status()["datasets"]["HCP"]["reused"] == 2
+        assert len(requests) == repair + 2
+        coordinate(run.directory)
+        assert old.read_text() == "current\n"
+        assert (old.parent / "error.log").exists() == failing
+        assert scheduler[-2:] == [("Aston1", "000"), ("Aston1", "001")]
+        assert len(scheduler) == 2 * (repair + 1)
+        result = SlurmExecutor.open_run(run.output_dir).collect()
+        assert len(result.data) == (4 if failing else 6)
+        assert stats == (
+            hcp.stat().st_ino,
+            hcp.stat().st_mtime_ns,
+            hcp_log.stat().st_mtime_ns,
+        )
+    dirs = {p for p in run.output_dir.rglob("*") if p.is_dir()}
+    with pytest.warns(UserWarning, match="No eligible"):
+        run.resubmit()
+    assert len(requests) == 4 and len(scheduler) == 6
+    assert dirs == {p for p in run.output_dir.rglob("*") if p.is_dir()}
+    import re
+
+    assert not any(
+        re.fullmatch(r"[a-f0-9]{32,64}|attempt-.*|revisions|\.attempts", p.name)
+        for p in dirs
+    )
+
+
+def test_open_original_follows_legacy_lineage(setup_run, tmp_path, monkeypatch):
+    from meganorm.API._detached import DetachedRun, coordinate
+    from meganorm.API._slurm_run import _SlurmRun
+    from meganorm.API._worker import _write_json
+
+    scheduler, cohorts, pipe = setup_run
+    calls = []
+
+    def legacy(root, parent=None):
+        pipeline = Pipeline(config=pipe.config, output_dir=root)
+        scheduler.states = ["COMPLETED", "COMPLETED", "OUT_OF_MEMORY", "OUT_OF_MEMORY"]
+        resource = SlurmExecutor(dataset_wise=True)
+        result = pipeline.run(cohorts, executor=resource)
+        pointer = root / ".meganorm-slurm/current.json"
+        state = json.loads(pointer.read_text())
+        folder = pointer.parent / state["run"]
+        state.update(
+            detached=True,
+            coordinator_options=dict(time=resource.time, on_error="continue"),
+        )
+        if parent:
+            state["revision"] = dict(
+                source=str(parent),
+                eligible=[],
+                inherited=[],
+                unattempted=[],
+                retries=[],
+                selected=["two"],
+            )
+        _write_json(pointer, state)
+        _write_json(
+            folder / "inputs.json",
+            dict(
+                state=state, on_error="continue", progress=False, contract_recipe=None
+            ),
+        )
+        _write_json(
+            folder / "coordinator.json",
+            dict(name="finished", id="999", log_dir=str(root / "logs" / state["run"])),
+        )
+        _write_json(
+            folder / "progress.json", {"one": {"completed": 2}, "two": {"failed": 2}}
+        )
+        DetachedRun(folder).publish(result)
+        return folder
+
+    parent = legacy(pipe.output_dir)
+    cohorts[1].line_freq = 60
+    middle = legacy(pipe.output_dir / "revisions" / ("b" * 64), parent)
+    leaf_root = middle.parent.parent / "revisions" / ("c" * 64)
+    leaf = legacy(leaf_root, middle)
+    previous = _SlurmRun(None, leaf, False)
+    previous.tasks["two", "000"].with_name("stderr.log").write_text("legacy traceback")
+
+    def cluster(argv, **kwargs):
+        if "meganorm.API._detached" in kwargs.get("input", ""):
+            calls.append(argv)
+            return SimpleNamespace(returncode=0, stdout="9010", stderr="")
+        return scheduler.command(argv, **kwargs)
+
+    monkeypatch.setattr(executors, "_command", cluster)
+    handle = SlurmExecutor.open_run(pipe.output_dir)
+    assert handle.directory == leaf
+    before = len(scheduler.jobs)
+    handle.resubmit()
+    assert handle.output_dir == pipe.output_dir
+    assert (handle.log_dir / "two/000/stderr.log").read_text() == "legacy traceback"
+    coordinate(handle.directory)
+    assert len(calls) == 1
+    records = [
+        json.loads(task.read_text())["record"]
+        for _, task, _ in list(scheduler.jobs.values())[before:]
+    ]
+    assert [(r["dataset"], r["participant_id"], r["line_freq"]) for r in records] == [
+        ("two", "000", 60),
+        ("two", "001", 60),
+    ]
+    assert handle.collect().data.index.tolist() == [
+        "one::000",
+        "one::001",
+        "two::000",
+        "two::001",
+    ]
+    assert all(p.exists() for p in (parent, middle, leaf))
+
+
+def test_full_list_invalidates_only_changed_participant(
+    partial_reference_run, monkeypatch
+):
+    from meganorm.API import pipeline
+
+    run, aston, requests, finish = partial_reference_run
+    all_datasets = [
+        Dataset(
+            name=name,
+            root=aston.root.parent / name,
+            task="rest",
+            extension=".fif",
+            demographics="participants.tsv",
+            device="MEGIN",
+        )
+        for name in ("HCP", "NIMH", "Aston1")
+    ]
+    finish(run.resubmit(), [("Aston1", "000"), ("Aston1", "001")])
+    before = run.collect()
+    (aston.root / "000/000_rest.fif").write_bytes(b"new")
+    retry = run.resubmit(datasets=all_datasets)
+    assert retry == run.resubmit(datasets=all_datasets)
+    all_datasets[-1].line_freq = 60
+    with pytest.raises(executors.CoordinationError, match="Conflicting"):
+        run.resubmit(datasets=all_datasets)
+    monkeypatch.setattr(
+        pipeline,
+        "process_participant",
+        lambda *a, **k: (_ for _ in ()).throw(ValueError("failed")),
+    )
+    current = finish(retry, [("Aston1", "000")])
+    assert len(current.data) == 5 and "Aston1::000" not in current.data.index
+    assert not Path(before.processing.loc["Aston1::000", "feature_path"]).exists()
+    pd.testing.assert_frame_equal(before.data.loc[current.data.index], current.data)
+    assert run.status()["datasets"]["Aston1"]["failed"] == 1
+
+
+def test_metadata_only_update_submits_no_jobs(partial_reference_run):
+    run, aston, requests, finish = partial_reference_run
+    finish(run.resubmit(), [("Aston1", "000"), ("Aston1", "001")])
+    before = run.collect()
+    aston.units = {"age": "years"}
+    with pytest.warns(UserWarning, match="No participant jobs"):
+        run.resubmit(datasets=aston)
+    assert len(requests) == 2
+    pd.testing.assert_frame_equal(before.data, run.collect().data)
+    assert ("Aston1", (("age", "years"),)) in run.collect()._provenance._dataset_units
+
+
+def test_legacy_ambiguity_lists_candidates(tmp_path):
+    from meganorm.API._worker import _write_json
+
+    def pointer(root, run, parent=None):
+        store = root / ".meganorm-slurm"
+        store.mkdir(parents=True)
+        state = dict(version=1, root=str(root), run=run, detached=True)
+        if parent:
+            state["revision"] = dict(source=str(parent))
+        _write_json(store / "current.json", state)
+        return store / run
+
+    parent = pointer(tmp_path, "1" * 32)
+    roots = [tmp_path / "revisions" / name for name in ("left", "right")]
+    for index, root in enumerate(roots):
+        pointer(root, str(index + 2) * 32, parent)
+    with pytest.raises(ValueError, match="Competing") as error:
+        SlurmExecutor.open_run(tmp_path)
+    assert all(str(root) in str(error.value) for root in roots)
+
+
+def test_stale_batch_cannot_replace_current_logs(tmp_path):
+    from meganorm.API._slurm_layout import arm_launch
+
+    stdout, stderr = tmp_path / "stdout.log", tmp_path / "stderr.log"
+    old = arm_launch(tmp_path, "old", stdout, stderr, participant=True)
+    current = arm_launch(tmp_path, "current", stdout, stderr, participant=True)
+    subprocess.run(
+        [*current, "/bin/sh", "-c", "echo new; echo diagnostic >&2"], check=True
+    )
+    for stale in (old, current):
+        subprocess.run(
+            [*stale, "/bin/sh", "-c", "echo stale; echo stale >&2"], check=True
+        )
+    assert stdout.read_text() == "new\n"
+    assert stderr.read_text() == "diagnostic\n"
+
+
+def test_concurrent_repair_requests_share_handoff(partial_reference_run, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    run, _, requests, finish = partial_reference_run
+    received, release = Event(), Event()
+    command = executors._command
+
+    def slow_ack(argv, **kwargs):
+        reply = command(argv, **kwargs)
+        if "meganorm.API._detached" in kwargs.get("input", ""):
+            received.set()
+            assert release.wait(10)
+        return reply
+
+    monkeypatch.setattr(executors, "_command", slow_ack)
+    with ThreadPoolExecutor(2) as pool:
+        first = pool.submit(run.resubmit)
+        assert received.wait(10)
+        second = pool.submit(run.resubmit)
+        release.set()
+        assert first.result(timeout=10) == second.result(timeout=10) == run
+    assert len(requests) == 2
+    assert len(finish(run, [("Aston1", "000"), ("Aston1", "001")]).data) == 6

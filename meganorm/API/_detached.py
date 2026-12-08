@@ -9,6 +9,8 @@ import json
 import os
 from pathlib import Path
 import shlex
+import shutil
+import warnings
 import sys
 import time
 
@@ -16,6 +18,13 @@ import pandas as pd
 
 from . import executors
 from ._provenance import PipelineRecipe, _PipelineContract, _Provenance
+from ._slurm_layout import (
+    arm_launch,
+    control_file,
+    current_directory,
+    latest_pointer,
+    participant_dir,
+)
 from ._slurm_run import output_lock, run_slurm
 from ._worker import _write_json, _digest
 from .executors import CoordinationError
@@ -63,8 +72,8 @@ def _lookup(name, since):
 class _Progress:
     """Checkpoint counts on the coordinator so notebook polling costs O(cohorts)."""
 
-    def __init__(self, directory, state, jobs):
-        self.path = directory / "progress.json"
+    def __init__(self, directory, state, jobs, inherited=()):
+        self.path = control_file(directory, state["run"], "progress.json")
         self.counts = {
             c["dataset"]["name"]: Counter(not_submitted=len(c["records"]))
             for c in state["cohorts"]
@@ -73,7 +82,10 @@ class _Progress:
         self.dirty = True
         self.updated = time.monotonic()
         for key, job in jobs.items():
-            self.observe_job(key, job)
+            if key in inherited and job.get("validated"):
+                self.update(key, "REUSED")
+            else:
+                self.observe_job(key, job)
         self.flush()
 
     def observe_job(self, key, job):
@@ -107,6 +119,7 @@ def existing_handoff(pointer, requested):
         return None
     existing = _read(pointer)
     if existing.get("detached") and not existing.get("submission_rejected"):
+        _, existing = latest_pointer(pointer.parent.parent)
         if all(
             existing[key] == requested[key]
             for key in (
@@ -118,26 +131,28 @@ def existing_handoff(pointer, requested):
                 "coordinator_options",
             )
         ):
-            handle = DetachedRun(pointer.parent / existing["run"])
+            handle = DetachedRun.open(pointer.parent.parent)
             handle._identity()
             return handle
     return None
 
 
 def handoff(pipeline, executor, pointer, state, coordinator_time):
-    directory = pointer.parent / state["run"]
-    directory.mkdir(mode=0o700, parents=True)
-    handle = DetachedRun(directory)
-    name = "mgn-c-" + directory.name
+    state["in_place"] = True
+    directory = current_directory(pointer, state)
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    handle = DetachedRun(directory, state["run"])
+    name = "mgn-c-" + state["run"]
     submission = dict(name=name, started=time.strftime("%Y-%m-%dT%H:%M:%S"), id=None)
-    logs = pipeline.output_dir / "logs" / state["run"]
-    logs.mkdir(mode=0o700, parents=True)
+    logs = pipeline.output_dir / "logs"
+    logs.mkdir(mode=0o700, parents=True, exist_ok=True)
     submission["log_dir"] = str(logs)
     state["detached"] = True
     inherited = state.get("revision", {}).get("inherited", [])
-    _Progress(directory, state, {tuple(e["job"]["key"]): e["job"] for e in inherited})
+    jobs = {tuple(e["job"]["key"]): e["job"] for e in inherited}
+    _Progress(directory, state, jobs, jobs)
     _write_json(
-        directory / "inputs.json",
+        handle.file("inputs.json"),
         dict(
             state=state,
             on_error=pipeline.on_error,
@@ -148,21 +163,25 @@ def handoff(pipeline, executor, pointer, state, coordinator_time):
         ),
     )
     with _gate(directory):
-        _write_json(directory / "coordinator.json", submission)
+        _write_json(handle.file("coordinator.json"), submission)
+        previous = _read(pointer) if pointer.exists() else None
+        launch = arm_launch(
+            directory, state["run"], logs / "coordinator.out", logs / "coordinator.err"
+        )
         _write_json(pointer, state)
-        path = str(logs).replace("%", "%%")
         argv = [
             "sbatch",
             "--parsable",
             "--no-requeue",
+            "--open-mode=truncate",
             "--nodes=1",
             "--ntasks=1",
             "--cpus-per-task=1",
             f"--job-name={name}",
             f"--mem={executor.memory}",
             f"--time={coordinator_time}",
-            f"--output={path}/coordinator.out",
-            f"--error={path}/coordinator.err",
+            "--output=/dev/null",
+            "--error=/dev/null",
         ]
         for key in ("partition", "account"):
             if value := getattr(executor, key):
@@ -170,7 +189,13 @@ def handoff(pipeline, executor, pointer, state, coordinator_time):
         script = (
             "#!/bin/sh\nexec "
             + shlex.join(
-                [sys.executable, "-m", "meganorm.API._detached", str(directory)]
+                [
+                    *launch,
+                    sys.executable,
+                    "-m",
+                    "meganorm.API._detached",
+                    str(directory),
+                ]
             )
             + "\n"
         )
@@ -183,11 +208,12 @@ def handoff(pipeline, executor, pointer, state, coordinator_time):
                     for term in ("timeout", "timed out", "socket", "communication")
                 ):
                     _write_json(
-                        directory / "outcome.json", dict(state="FAILED", reason=message)
+                        handle.file("outcome.json"),
+                        dict(state="FAILED", reason=message),
                     )
                     state["submission_rejected"] = True
                     state["complete"] = True
-                    _write_json(pointer, state)
+                    _write_json(pointer, previous or state)
                     raise ValueError(f"Coordinator submission rejected: {message}")
                 raise CoordinationError(message)
             submission["id"] = _slurm_job_id(result.stdout)
@@ -196,8 +222,8 @@ def handoff(pipeline, executor, pointer, state, coordinator_time):
                 submission["id"] = _lookup(name, submission["started"])
             except CoordinationError as uncertain:
                 raise CoordinationError(f"{error}. {uncertain}") from error
-        _write_json(directory / "coordinator.json", submission)
-    return handle
+        _write_json(handle.file("coordinator.json"), submission)
+    return DetachedRun(directory)
 
 
 def _frame_payload(frame):
@@ -306,60 +332,101 @@ class _RunStatus(dict):
 class DetachedRun:
     """Monitor, collect, cancel or revise a detached SLURM run."""
 
-    directory: Path
+    location: Path
+    generation: str | None = None
 
     @classmethod
     def open(cls, output_dir):
-        store = Path(output_dir).expanduser().resolve() / ".meganorm-slurm"
-        pointer = store / "current.json"
-        if not pointer.is_file() or not (state := _read(pointer)).get("detached"):
-            raise ValueError(f"No detached SLURM run in {output_dir}.")
-        run_id = state["run"]
-        if (
-            state.get("version") != 1
-            or state["root"] != str(store.parent)
-            or len(run_id) != 32
-            or any(c not in "0123456789abcdef" for c in run_id)
-        ):
-            raise CoordinationError("Unsupported or relocated detached SLURM run.")
-        return cls(store / run_id)
+        root = Path(output_dir).expanduser().resolve()
+        pointer = root / ".meganorm-slurm" / "current.json"
+        if not pointer.is_file():
+            raise ValueError(f"No detached SLURM run in {root}.")
+        handle = cls(pointer.parent / "current")
+        handle.snapshot()
+        return handle
 
     @property
     def output_dir(self):
-        """Shared output directory to pass to SlurmExecutor.open_run()."""
-        return self.directory.parent.parent
+        return self.location.parent.parent
+
+    def snapshot(self):
+        if self.generation is not None or self.location.name != "current":
+            return self
+        pointer, state = latest_pointer(self.output_dir)
+        return DetachedRun(current_directory(pointer, state), state["run"])
+
+    @property
+    def directory(self):
+        return self.snapshot().location
+
+    def file(self, name):
+        handle = self.snapshot()
+        return control_file(handle.location, handle.generation, name)
 
     def resubmit(self, *, datasets=None):
-        """Submit a detached revision using saved inputs or updated named cohorts."""
+        """Repair eligible participants in this output directory under SLURM."""
         from ._slurm_run import prepare_revision
 
-        self.check_recovery()
-        with output_lock(self.output_dir):
-            state = _read(self.directory.parent / "current.json")
-            if state["run"] != self.directory.name:
-                raise CoordinationError("The source run has been superseded.")
-            inputs = _read(self.directory / "inputs.json")
+        # Serialize requests separately from the lock held by a running coordinator.
+        store = self.output_dir / ".meganorm-slurm"
+        observed = self.snapshot()
+        terminal = {"COMPLETED", "FAILED", "CANCELLED"}
+        was_active = observed._state()["state"] not in terminal
+        with _gate(store):
+            handle = self.snapshot()
+            state = _read(handle.directory.parent / "current.json")
+            inputs = _read(handle.file("inputs.json"))
             pipeline = _saved_pipeline(inputs, self.output_dir)
+            supplied = None if datasets is None else pipeline._prepare_run(datasets)
+            handle._identity()
+            phase = handle._state()["state"]
+            if was_active or observed != handle or phase not in terminal:
+                _check_active_request(pipeline, state, supplied)
+                return self
+            handle.check_recovery()
             executor = executors.SlurmExecutor(
                 **{"dataset_wise": True, **state["resources"]}
             )
-            revision = prepare_revision(pipeline, executor, self, state, datasets)
-            pointer = pipeline.output_dir / ".meganorm-slurm" / "current.json"
-            existing = existing_handoff(pointer, revision)
-            if existing is not None:
-                return existing
-            with output_lock(pipeline.output_dir, fresh=True):
-                return handoff(
+            with output_lock(self.output_dir):
+                repair = prepare_revision(pipeline, executor, handle, state, supplied)
+                eligible = repair["revision"]["eligible"]
+                completed = handle._state().get("result_sha256")
+                aggregate = repair["cohorts"] != state["cohorts"] or (
+                    not completed
+                    and any(
+                        e["job"]["state"] == "COMPLETED"
+                        for e in repair["revision"]["inherited"]
+                    )
+                )
+                if not eligible and not aggregate:
+                    warnings.warn(
+                        "No eligible participants need to run.",
+                        UserWarning,
+                        stacklevel=2,
+                    )
+                    return self
+                if not state.get("in_place"):
+                    _import_logs(handle, state, repair, self.output_dir / "logs")
+                if not eligible:
+                    _aggregate_only(pipeline, executor, handle, repair)
+                    warnings.warn(
+                        "Updated the combined result. No participant jobs were needed.",
+                        UserWarning,
+                        stacklevel=2,
+                    )
+                    return self
+                handoff(
                     pipeline,
                     executor,
-                    pointer,
-                    revision,
-                    revision["coordinator_options"]["time"],
+                    store / "current.json",
+                    repair,
+                    repair["coordinator_options"]["time"],
                 )
+                return self
 
     @property
     def cancel_requested(self):
-        return (self.directory / "cancel.request").exists()
+        return (self.file("cancel.request")).exists()
 
     @contextmanager
     def submission_guard(self):
@@ -369,7 +436,7 @@ class DetachedRun:
             yield
 
     def _identity(self, *, wait=True):
-        path = self.directory / "coordinator.json"
+        path = self.file("coordinator.json")
         job = _read(path)
         if job["id"] is None:
             # The caller may have died after sbatch but before saving the reply.
@@ -410,7 +477,7 @@ class DetachedRun:
         return "UNKNOWN"
 
     def _state(self):
-        end = self.directory / "outcome.json"
+        end = self.file("outcome.json")
         if end.is_file():
             return _read(end)
         try:
@@ -435,7 +502,7 @@ class DetachedRun:
         return dict(state="CANCELLING" if self.cancel_requested else scheduler)
 
     def check_recovery(self):
-        if self.cancel_requested and not (self.directory / "cancel.sent").exists():
+        if self.cancel_requested and not (self.file("cancel.sent")).exists():
             raise CoordinationError(
                 "Run cancellation is incomplete. Call cancel() to finish it."
             )
@@ -448,15 +515,15 @@ class DetachedRun:
     @property
     def log_dir(self):
         """Directory containing the coordinator logs for this run."""
-        return Path(
-            _read(self.directory / "coordinator.json").get("log_dir", self.directory)
-        )
+        return Path(_read(self.file("coordinator.json")).get("log_dir", self.directory))
 
     def status(self):
         """Return coordinator state, last recorded participant counts and log paths."""
-        counts = _read(self.directory / "progress.json")
+        if self.generation is None and self.location.name == "current":
+            return self.snapshot().status()
+        counts = _read(self.file("progress.json"))
         status = self._state()
-        job = _read(self.directory / "coordinator.json")
+        job = _read(self.file("coordinator.json"))
         logs = Path(job.get("log_dir", self.directory))
         pattern = (
             "dataset-*/participant-*/attempt-*/stderr.log"
@@ -469,7 +536,10 @@ class DetachedRun:
             datasets=counts,
             stdout=logs / "coordinator.out",
             stderr=logs / "coordinator.err",
-            participant_logs=str(logs / pattern),
+            participant_logs=str(
+                logs
+                / ("*/*/stderr.log" if self.location.name == "current" else pattern)
+            ),
         )
 
     def publish(self, result):
@@ -492,7 +562,7 @@ class DetachedRun:
         digest = _digest(path)
         path.replace(self.directory / f"result-{digest}.json")
         _write_json(
-            self.directory / "outcome.json",
+            self.file("outcome.json"),
             dict(state="COMPLETED", result_sha256=digest),
         )
 
@@ -500,14 +570,18 @@ class DetachedRun:
         """Wait without taking ownership of any scheduler job."""
         missing = 0
         while True:
-            status = self._state()
+            handle = self.snapshot()
+            status = handle._state()
             missing = missing + 1 if status["state"] == "UNKNOWN" else 0
             if missing >= executors._MISSING_LIMIT:
                 raise CoordinationError(
                     "Coordinator state is unresolved. Check SLURM accounting and collect again."
                 )
             if status["state"] == "COMPLETED":
-                return _load_result(self.directory, status["result_sha256"])
+                result = _load_result(handle.directory, status["result_sha256"])
+                if self.snapshot() == handle:
+                    return result
+                continue
             if status["state"] in {"FAILED", "CANCELLED"}:
                 raise CoordinationError(
                     f"{status.get('reason', status['state'])} See {self.log_dir / 'coordinator.err'}"
@@ -516,29 +590,39 @@ class DetachedRun:
 
     def cancel(self):
         """Close the submission gate and cancel only jobs belonging to this run."""
-        if (self.directory / "cancel.sent").exists() or self._state()[
-            "state"
-        ] == "COMPLETED":
+        if self.generation is None and self.location.name == "current":
+            with _gate(self.location.parent):
+                return self.snapshot().cancel()
+        if (self.file("cancel.sent")).exists() or self._state()["state"] == "COMPLETED":
             return
-        (self.directory / "cancel.request").touch()
+        (self.file("cancel.request")).touch()
         with _gate(self.directory):
-            session = executors._SlurmRun(None, self.directory, False)
+            session = executors._SlurmRun(
+                None,
+                self.directory,
+                False,
+                generation=(
+                    self.snapshot().generation
+                    if self.directory.name == "current"
+                    else None
+                ),
+            )
             errors = []
             jobs = []
             for key in session.active:
                 job = session.jobs[key]
-                name = "mgn-" + session.tasks[key].parent.name
+                name = job.get("name", "mgn-" + session.tasks[key].parent.name)
                 try:
                     jobs.append((job["id"] or _lookup(name, job["started"]), name))
                 except CoordinationError as error:
                     errors.append(str(error))
-            coordinator = _read(self.directory / "coordinator.json")
+            coordinator = _read(self.file("coordinator.json"))
             try:
                 if coordinator["id"] is None:
                     coordinator["id"] = _lookup(
                         coordinator["name"], coordinator["started"]
                     )
-                    _write_json(self.directory / "coordinator.json", coordinator)
+                    _write_json(self.file("coordinator.json"), coordinator)
                 jobs.insert(0, (coordinator["id"], coordinator["name"]))
             except CoordinationError as error:
                 errors.append(str(error))
@@ -557,7 +641,128 @@ class DetachedRun:
                         errors.append(f"{name} ({job_id}): {reply.stderr.strip()}")
             if errors:
                 raise CoordinationError("Cancellation incomplete: " + ", ".join(errors))
-            (self.directory / "cancel.sent").touch()
+            (self.file("cancel.sent")).touch()
+
+
+def _check_active_request(pipeline, state, supplied):
+    from ._slurm_run import _inputs, _jsonable, _settings
+
+    if supplied is None:
+        return
+    saved = {c["dataset"]["name"]: c for c in state["cohorts"]}
+    for dataset in supplied:
+        cohort = saved.get(dataset.name)
+        if cohort is None or cohort["dataset"] != _jsonable(_settings(dataset)):
+            raise CoordinationError(
+                "Conflicting dataset settings while the coordinator is active."
+            )
+        frame = dataset.discover()
+        pipeline._preflight([dataset], frame)
+        if cohort["records"] != _jsonable(frame.to_dict("records")) or cohort[
+            "inputs"
+        ] != _inputs(dataset, frame):
+            raise CoordinationError("Dataset inputs differ from the active repair.")
+    repair = state.get("revision")
+    if repair:
+        requested = {d.name for d in supplied}
+        outstanding = {key[0] for key in repair["eligible"]}
+        omitted_failures = {
+            entry["job"]["key"][0]
+            for entry in repair["inherited"]
+            if not entry["job"].get("validated")
+            and entry["job"]["state"] != "CANCELLED"
+        }
+        newly_selected = requested - set(repair["selected"] or saved)
+        if not outstanding <= requested or newly_selected & omitted_failures:
+            raise CoordinationError(
+                "The requested cohorts conflict with the active repair."
+            )
+
+
+def _aggregate_only(pipeline, executor, parent, state):
+    """Commit a metadata-only update after assembling all validated inputs locally."""
+    from ._slurm_run import _dispatch, _manifest
+    from .datasets import Dataset
+
+    store = pipeline.output_dir / ".meganorm-slurm"
+    handle = DetachedRun(store / "current", state["run"])
+    handle.directory.mkdir(parents=True, exist_ok=True)
+    state["detached"] = True
+    inputs = _read(parent.file("inputs.json"))
+    _write_json(handle.file("inputs.json"), {**inputs, "state": state})
+    job = _read(parent.file("coordinator.json"))
+    _write_json(
+        handle.file("coordinator.json"),
+        {**job, "log_dir": str(pipeline.output_dir / "logs")},
+    )
+    datasets = [Dataset(**c["dataset"]) for c in state["cohorts"]]
+    manifests = [_manifest(c["records"]) for c in state["cohorts"]]
+    pending = store / "aggregate.json"
+    try:
+        result = _dispatch(
+            pipeline, executor, datasets, manifests, pending, state, True
+        )
+        handle.publish(result)
+        handle.file("prepared").touch()
+        pending.replace(store / "current.json")
+    finally:
+        pending.unlink(missing_ok=True)
+
+
+def _import_logs(handle, state, repair, destination):
+    """Copy the selected legacy diagnostics without changing their original files."""
+
+    def copy(old, new):
+        if old.is_file():
+            new.parent.mkdir(parents=True, exist_ok=True)
+            temporary = new.with_name(new.name + ".importing")
+            temporary.unlink(missing_ok=True)
+            shutil.copy2(old, temporary)
+            temporary.replace(new)
+            return True
+        return False
+
+    for name in ("coordinator.out", "coordinator.err"):
+        copy(handle.log_dir / name, destination / name)
+    retained = {
+        tuple(e["job"]["key"]): e["job"] for e in repair["revision"]["inherited"]
+    }
+    for key, job in retained.items():
+        job["scheduler_log"] = str(participant_dir(destination, key) / "stderr.log")
+
+    # A legacy coordinator could stop before launching a replacement. Find
+    # the last participant diagnostics along its recorded lineage in that case.
+    seen = set()
+    directory = handle.directory
+    while True:
+        source = executors._SlurmRun(None, directory, True)
+        source.restore_revision(state)
+        for key in source.jobs.keys() - seen:
+            logs = participant_dir(destination, key)
+            task = source.tasks[key].parent
+            files = {
+                name: task / name for name in ("stdout.log", "stderr.log", "error.log")
+            }
+            files["processing.log"] = (
+                task
+                / "Features"
+                / "Saved_outputs"
+                / "log_summary"
+                / f"subject_{key[1]}_report.log"
+            )
+            for name, old in files.items():
+                if copy(old, logs / name):
+                    seen.add(key)
+        parent = state.get("revision", {}).get("source")
+        if not parent:
+            break
+        ancestor = Path(parent)
+        if ancestor.parent != directory.parents[3] / ".meganorm-slurm":
+            raise CoordinationError(
+                "Invalid parent directory in legacy SLURM revision."
+            )
+        directory = ancestor
+        state = _read(directory / "inputs.json")["state"]
 
 
 def _saved_pipeline(inputs, root):
@@ -584,13 +789,22 @@ def _saved_pipeline(inputs, root):
 
 
 def coordinate(directory):
-    handle = DetachedRun(directory)
+    handle = DetachedRun(directory).snapshot()
     root = directory.parent.parent
-    inputs = _read(directory / "inputs.json")
     with output_lock(root, wait=True):
+        state = _read(directory.parent / "current.json")
+        generation = os.environ.get(
+            "MEGANORM_COORDINATOR", handle.generation or directory.name
+        )
+        if (
+            state["run"] != generation
+            or current_directory(directory.parent / "current.json", state) != directory
+        ):
+            return
+        inputs = _read(handle.file("inputs.json"))
         # SLURM also supplies the ID if the submitting process lost its reply.
         with _gate(directory):
-            job = _read(directory / "coordinator.json")
+            job = _read(handle.file("coordinator.json"))
             allocation = os.environ.get("SLURM_JOB_ID", "")
             if (
                 job["id"] is None
@@ -598,16 +812,16 @@ def coordinate(directory):
                 and os.environ.get("SLURM_JOB_NAME") == job["name"]
             ):
                 job["id"] = allocation
-                _write_json(directory / "coordinator.json", job)
-        if (directory / "claimed").exists() or handle.cancel_requested:
+                _write_json(handle.file("coordinator.json"), job)
+        if (handle.file("claimed")).exists() or handle.cancel_requested:
             return
-        (directory / "claimed").touch(exist_ok=False)
+        (handle.file("claimed")).touch(exist_ok=False)
         try:
             pipeline = _saved_pipeline(inputs, root)
-            run_slurm(pipeline, coordinator=directory.name)
+            run_slurm(pipeline, coordinator=generation)
         except BaseException as error:
             _write_json(
-                directory / "outcome.json",
+                handle.file("outcome.json"),
                 dict(
                     state="CANCELLED" if handle.cancel_requested else "FAILED",
                     reason=str(error),

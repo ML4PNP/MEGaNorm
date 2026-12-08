@@ -3,7 +3,6 @@
 from collections import deque
 from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, replace
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -11,6 +10,7 @@ from uuid import uuid4
 
 import pandas as pd
 
+from ._slurm_layout import current_directory
 from .datasets import Dataset, _NoRecordingsFound
 from .executors import SlurmExecutor, _SlurmRun, CoordinationError, SubmissionQuota
 from ._worker import _digest, _write_json, read_attempt
@@ -24,7 +24,12 @@ def output_lock(root, *, fresh=False, wait=False):
     if os.name == "posix":
         import fcntl
 
-        handle = (root / ".meganorm-run.lock").open("a+b")
+        legacy = root / ".meganorm-run.lock"
+        if legacy.exists():
+            handle = legacy.open("a+b")
+        else:
+            pointer.parent.mkdir(exist_ok=True)
+            handle = (pointer.parent / "run.lock").open("a+b")
     else:
         handle = nullcontext()
     with handle:
@@ -194,7 +199,7 @@ def run_slurm(
 
             handle = DetachedRun.open(root)
             handle.check_recovery()
-            if not (handle.directory / "prepared").exists():
+            if not handle.file("prepared").exists():
                 if handle.cancel_requested:
                     raise CoordinationError(
                         "Detached run cancelled before extraction started."
@@ -253,6 +258,12 @@ def run_slurm(
         existing = existing_handoff(pointer, state)
         if existing is not None:
             return existing
+        if pointer.exists() and not json.loads(pointer.read_text()).get(
+            "submission_rejected"
+        ):
+            raise CoordinationError(
+                "Use open_run().resubmit() to update this run or choose a new output directory."
+            )
     guard = nullcontext() if restoring else output_lock(root, fresh=True)
     with guard:
         if detached:
@@ -272,20 +283,29 @@ def run_slurm(
 def _dispatch(pipeline, executor, datasets, manifests, pointer, state, recovering):
     from .pipeline import _FeatureSchemaError, _PipelineCompatibilityError
 
-    directory = pointer.parent / state["run"]
+    directory = current_directory(pointer, state)
     logs = (
         pipeline.output_dir / "logs" / state["run"]
         if state.get("centralized_logs")
         else None
     )
-    session = _SlurmRun(executor, directory, recovering, log_dir=logs)
+    generation = state["run"] if state.get("in_place") else None
+    if generation:
+        logs = pipeline.output_dir / "logs"
+    session = _SlurmRun(
+        executor, directory, recovering, log_dir=logs, generation=generation
+    )
     session.restore_revision(state)
     if state.get("detached"):
         from ._detached import DetachedRun, _Progress
 
-        session.progress_observer = _Progress(directory, state, session.jobs)
+        session.progress_observer = _Progress(
+            directory, state, session.jobs, session.inherited
+        )
         if not recovering:
-            session.submission_guard = DetachedRun(directory).submission_guard
+            session.submission_guard = DetachedRun(
+                directory, generation
+            ).submission_guard
     if recovering:
         session.deferred = {tuple(key) for key in state.get("deferred", [])}
         session.resume_unsubmitted = state.get("resume_unsubmitted", False)
@@ -412,7 +432,12 @@ def prepare_revision(pipeline, executor, handle, state, supplied):
     cohorts, recipe = _capture(pipeline, list(datasets.values()), manifests)
     if not updates and recipe != state["recipe"]:
         raise ValueError("Scientific recipe changed since submission.")
-    source = _SlurmRun(executor, handle.directory, True)
+    source = _SlurmRun(
+        executor,
+        handle.directory,
+        True,
+        generation=state["run"] if state.get("in_place") else None,
+    )
     source.restore_revision(state)
     # A new request may explicitly retry failures inherited from an earlier revision.
     source.original_jobs.update(source.inherited)
@@ -470,6 +495,7 @@ def prepare_revision(pipeline, executor, handle, state, supplied):
 
     revision = dict(
         source=str(handle.directory),
+        source_run=state["run"],
         selected=(
             [name for name in datasets if name in updates]
             if supplied is not None
@@ -480,14 +506,10 @@ def prepare_revision(pipeline, executor, handle, state, supplied):
         unattempted=unattempted,
         inherited=inherited,
     )
-    # Identical requests on a given parent reconnect even after a lost sbatch reply.
-    digest = hashlib.sha256(
-        json.dumps([revision, cohorts], sort_keys=True).encode()
-    ).hexdigest()
-    pipeline.output_dir = handle.output_dir / "revisions" / digest
     return dict(
         version=1,
         root=str(pipeline.output_dir),
+        in_place=True,
         run=uuid4().hex,
         complete=False,
         resume_unsubmitted=True,
