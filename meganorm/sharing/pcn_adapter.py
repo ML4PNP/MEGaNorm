@@ -160,6 +160,7 @@ def prior_pattern(
     variables,
     coords,
     *,
+    log_parameters=None,
     allow_linear=True,
     allow_random=True,
 ):
@@ -221,6 +222,8 @@ def prior_pattern(
             and np.any(pars[0] >= pars[1])
         ):
             reject()
+        if log_parameters is not None and dist in {"Gamma", "HalfNormal", "LogNormal"}:
+            log_parameters.add(name)
         variables[name] = ("chain", "draw", *(dims or []))
     elif kind == "LinearPrior":
         if not allow_linear or dims is not None:
@@ -242,6 +245,7 @@ def prior_pattern(
             fitted,
             variables,
             coords,
+            log_parameters=log_parameters,
             allow_linear=False,
             allow_random=False,
         )
@@ -253,6 +257,7 @@ def prior_pattern(
             fitted,
             variables,
             coords,
+            log_parameters=log_parameters,
             allow_linear=False,
         )
         match(state, pattern)
@@ -267,6 +272,7 @@ def prior_pattern(
             fitted,
             variables,
             coords,
+            log_parameters=log_parameters,
             allow_linear=False,
             allow_random=False,
         )
@@ -293,6 +299,7 @@ def prior_pattern(
                     fitted,
                     variables,
                     coords,
+                    log_parameters=log_parameters,
                     allow_linear=False,
                     allow_random=False,
                 )
@@ -336,9 +343,17 @@ def model_pattern(manifest, response=None, state=None):
         if likelihood.get("name") not in names:
             reject()
         pattern["likelihood"] = {"name": likelihood["name"]}
+        log_parameters = set()
         for param in names[likelihood["name"]]:
             pattern["likelihood"][param] = prior_pattern(
-                likelihood.get(param), param, None, manifest, fitted, variables, coords
+                likelihood.get(param),
+                param,
+                None,
+                manifest,
+                fitted,
+                variables,
+                coords,
+                log_parameters=log_parameters,
             )
         for key in ("draws", "tune", "cores", "chains", "vi_iterations", "vi_draws"):
             pattern[key] = COUNT
@@ -370,7 +385,11 @@ def model_pattern(manifest, response=None, state=None):
                             len(coords[dimensions[-1]]) - 1
                         )
                     elif "_offset_" not in variable:
-                        expected[variable] = math.prod(
+                        # PyMC may cache the log-transformed free variable name.
+                        key = variable
+                        if variable in log_parameters and variable + "_log__" in cache:
+                            key = variable + "_log__"
+                        expected[key] = math.prod(
                             len(coords[d]) for d in dimensions[2:]
                         )
             pattern["_parameter_dimensions"] = expected

@@ -9,11 +9,13 @@ import pandas as pd
 from pcntoolkit import HBR, NormData
 
 
-def data(name="train", responses=("roi",)):
+def data(name="train", responses=("roi",), *, batch_effects=("site",)):
     rng = np.random.default_rng(2026 if name == "train" else 2027)
     frame = pd.DataFrame(
         {"age": np.tile(np.linspace(20, 70, 12), 2), "site": np.repeat(["A", "B"], 12)}
     )
+    if "sex" in batch_effects:
+        frame["sex"] = np.tile(["F", "M"], len(frame) // 2)
     for i, response in enumerate(responses):
         frame[response] = (i + 1) * (
             1 + (0.1 + 0.02 * i) * frame.age + rng.normal(0, 0.3, len(frame))
@@ -24,7 +26,7 @@ def data(name="train", responses=("roi",)):
         frame,
         covariates=["age"],
         response_vars=list(responses),
-        batch_effects=["site"],
+        batch_effects=list(batch_effects),
         subject_ids="participant",
     )
 

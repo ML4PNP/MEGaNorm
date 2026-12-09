@@ -89,3 +89,62 @@ def test_unexpected_parameter_name_rejected(fitted, metadata, tmp_path):
     with pytest.raises(PrivacyError) as exc:
         export(model, metadata, tmp_path / "out")
     assert "PRIVATE_ID" not in str(exc.value)
+
+
+def test_sex_site_log_dimensions_roundtrip(manifest, tmp_path):
+    from pcntoolkit import NormativeModel
+    from meganorm.sharing.errors import PrivacyError
+    from meganorm.sharing.pcn_adapter import validate_adaptation_state
+    from support.bundles import hbr, load_backend
+
+    batches = ("sex", "site")
+    model = NormativeModel(
+        hbr(),
+        save_dir=str(tmp_path / "fit"),
+        savemodel=False,
+        saveresults=False,
+        saveplots=False,
+        evaluate_model=False,
+    )
+    model.fit(data(batch_effects=batches))
+    # Reproduce the populated cache even on PCNToolkit versions that fill it lazily.
+    dimensions = DIMENSIONS.copy()
+    dimensions.pop("site_sigma_intercept_mu")
+    dimensions.update(
+        sex_sigma_intercept_mu_log__=1,
+        site_sigma_intercept_mu_log__=1,
+        normalized_sex_offset_intercept_mu_zerosum__=1,
+    )
+    model["roi"]._parameter_dimensions = dimensions.copy()
+    validate_adaptation_state(model)
+
+    manifest.pop("files")
+    manifest["adapter"]["profile"] = "hbr-native"
+    manifest["capabilities"] = ["predict", "transfer", "extend"]
+    manifest["batch_effects"].insert(
+        0,
+        {
+            "name": "sex",
+            "categories": [{"label": "F", "code": 0}, {"label": "M", "code": 1}],
+        },
+    )
+    bundle = export(model, manifest, tmp_path / "bundle")
+    restored = load_backend(bundle.path)
+    assert restored["roi"]._parameter_dimensions == dimensions
+    before = data("test", batch_effects=batches)
+    after = data("test", batch_effects=batches)
+    model.predict(before)
+    restored.predict(after)
+    for field in ("Yhat", "Z"):
+        np.testing.assert_allclose(before[field], after[field], rtol=1e-8, atol=1e-8)
+
+    transformed_slope = dimensions.copy()
+    transformed_slope["slope_mu_log__"] = transformed_slope.pop("slope_mu")
+    for invalid in (
+        dict(dimensions, sex_sigma_intercept_mu=1),  # Both spellings.
+        dict(dimensions, site_sigma_intercept_mu_log__=2),  # Incorrect dimension.
+        transformed_slope,  # Normal prior.
+    ):
+        model["roi"]._parameter_dimensions = invalid
+        with pytest.raises(PrivacyError):
+            validate_adaptation_state(model)
