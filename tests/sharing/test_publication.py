@@ -156,10 +156,20 @@ def test_changed_bundle_version_conflicts_before_new_archive(
     providers, bundles, tmp_path
 ):
     _, archive = providers
-    push(bundles(), tmp_path)
+    model = Share.load(bundles())
+    parent = tmp_path / "exports"
+    first = Share.export(model, output_dir=parent, metadata_reviewed=True)
+    push(first, tmp_path)
     count = len(mutations(archive))
+    metadata = model.manifest.metadata.model_dump(mode="json")
+    metadata["description"] = "Changed"
+    replacement = Share.export(
+        model, output_dir=parent, metadata=metadata, metadata_reviewed=True
+    )
+    assert replacement.path == first.path
+    assert replacement.bundle_sha256 != first.bundle_sha256
     with pytest.raises(VersionConflictError):
-        push(bundles(description="Changed"), tmp_path)
+        push(replacement, tmp_path)
     assert len(mutations(archive)) == count
 
 

@@ -32,6 +32,7 @@ class Share:
         model,
         *,
         output_dir,
+        overwrite=True,
         model_id=None,
         version=None,
         metadata=None,
@@ -39,7 +40,18 @@ class Share:
         metadata_reviewed=False,
         limits=None,
     ):
-        """Create a portable model.zip from captured processing and fitted state.
+        """Export a portable ZIP bundle beneath a reusable parent directory.
+
+        ``output_dir`` contains ``namespace/name/name-version.zip``, derived
+        from the validated ``model_id`` and ``version``. By default,
+        ``overwrite=True`` atomically replaces only that local archive.
+        Use ``overwrite=False`` to raise VersionConflictError with the target
+        path if it already exists. Other models, versions and parent-directory
+        contents are retained. The returned ModelBundle.path is the final path.
+
+        Failed export or validation preserves an existing archive and the
+        model's release metadata. Published versions remain immutable;
+        this option applies only to local export.
 
         Scientific Config, input profiles, units and feature definitions come
         from the fitted pipeline. Supply reviewed public metadata and, for
@@ -176,11 +188,13 @@ class Share:
             document["responses"] = [
                 r.model_dump(mode="json") for r in retained.responses
             ]
+        state_digest = fitted_state_digest(backend)
         bundle = _export_model(
             backend,
             metadata=document,
             recipe=recipe,
             output_dir=output_dir,
+            overwrite=overwrite,
             metadata_reviewed=True,
             limits=DEFAULT_LIMITS if limits is None else limits,
         )
@@ -190,8 +204,8 @@ class Share:
             bundle_sha256=bundle.bundle_sha256,
         ).model_dump_json()
         model._bundle_sha256 = bundle.bundle_sha256
-        model._release_state_digest = fitted_state_digest(backend)
-        model._resource_descriptions = copy.deepcopy(resources)
+        model._release_state_digest = state_digest
+        model._resource_descriptions = document["resources"]
         return bundle
 
     @staticmethod

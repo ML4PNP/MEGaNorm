@@ -287,23 +287,24 @@ def _export_model(
     metadata,
     recipe,
     output_dir,
+    overwrite=True,
     metadata_reviewed=False,
     limits=DEFAULT_LIMITS,
 ) -> ModelBundle:
-    """Export validated pipeline and fitted native state to ``output_dir/model.zip``.
+    """Export to ``output_dir/namespace/name/name-version.zip`` atomically.
 
     Supply manifest metadata without ``files``; inventory and hashes are generated.
     Affirm review of public labels/text with ``metadata_reviewed=True``. No source
-    model files are copied or changed. Existing destinations are never replaced.
+    model files are copied or changed. Only the exact archive is replaced when
+    ``overwrite=True``; ``False`` installs exclusively, including concurrent calls.
     Aggregate scalers and site summaries remain available for native reuse.
     """
     from .pcn_adapter import export_state
 
     if metadata_reviewed is not True:
         raise PrivacyError("Review public names and narrative metadata before export.")
-    output = Path(output_dir)
-    if output.exists() or output.is_symlink():
-        raise VersionConflictError("Export destination already exists.")
+    if type(overwrite) is not bool:
+        raise TypeError("overwrite must be a boolean.")
     with sanitized(), tempfile.TemporaryDirectory(prefix="meganorm-export-") as temp:
         document = copy.deepcopy(metadata)
         if type(document) is not dict or "files" in document:
@@ -323,11 +324,16 @@ def _export_model(
         document["files"] = [dict(path=n, sha256="0" * 64, size_bytes=1) for n in names]
         manifest = parse_manifest(document)
         compatible(document)
-        root = Path(temp) / "payload"
-        root.mkdir()
         from .recipe import validate_recipe, canonical
 
         validate_recipe(recipe, manifest)
+        namespace, name = manifest.model_id.split("/")
+        output = Path(output_dir) / namespace / name / f"{name}-{manifest.version}.zip"
+        conflict = f"Export archive already exists: {output}"
+        if not overwrite and (output.exists() or output.is_symlink()):
+            raise VersionConflictError(conflict)
+        root = Path(temp) / "payload"
+        root.mkdir()
         (root / "recipe.json").write_bytes(canonical(recipe))
         (root / "datasets.json").write_bytes(
             canonical([d.model_dump(mode="json") for d in manifest.metadata.datasets])
@@ -344,29 +350,31 @@ def _export_model(
                 dict(path=name, sha256=digest, size_bytes=p.stat().st_size)
             )
         (root / "manifest.json").write_bytes(canonical_manifest(document))
-        archive = Path(temp) / "model.zip"
-        write_archive(root, archive, names + ["manifest.json"], limits)
-        with staged(archive, limits) as (_, _, digest):
-            pass
         output.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            output.mkdir()
-        except FileExistsError:
-            raise VersionConflictError("Export destination already exists.") from None
-        try:
-            with archive.open("rb") as src, (output / "model.zip").open("xb") as dst:
-                copy_stream(src, dst, limits.max_archive_bytes)
-        except BaseException:
-            (output / "model.zip").unlink(missing_ok=True)
-            output.rmdir()
-            raise
-        return ModelBundle(
-            path=output / "model.zip",
-            model_id=manifest.model_id,
-            version=manifest.version,
-            schema_version=manifest.schema_version,
-            bundle_sha256=digest,
-        )
+        with tempfile.TemporaryDirectory(
+            prefix=".meganorm-export-", dir=output.parent
+        ) as archive_dir:
+            archive = Path(archive_dir) / "model.zip"
+            write_archive(root, archive, names + ["manifest.json"], limits)
+            with staged(archive, limits) as (_, _, digest):
+                pass
+            bundle = ModelBundle(
+                path=output,
+                model_id=manifest.model_id,
+                version=manifest.version,
+                schema_version=manifest.schema_version,
+                bundle_sha256=digest,
+            )
+            if overwrite:
+                os.replace(archive, output)
+            else:
+                try:
+                    # A hard link publishes complete bytes without replacing a
+                    # destination created after the preflight existence check.
+                    os.link(archive, output)
+                except FileExistsError:
+                    raise VersionConflictError(conflict) from None
+            return bundle
 
 
 def validate_bundle(

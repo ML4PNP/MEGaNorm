@@ -153,7 +153,7 @@ participant tables and internal dataset names are not copied automatically.
        ],
    }
    bundle = Share.export(
-       model, output_dir="reference_bundle",
+       model, output_dir="bundles",
        model_id="your-account/sensor-meg-reference", version="0.1.0",
        metadata=public_metadata, metadata_reviewed=True,
    )
@@ -164,14 +164,28 @@ participant tables and internal dataset names are not copied automatically.
 Replace the illustrative metadata with reviewed information and check that each
 cohort references its captured acquisition profile. Export automatically packs
 the fitted model, scientific Config, feature definitions, input profiles and
-fitted transformations into ``model.zip``. It excludes recordings, participant
+fitted transformations into a ZIP archive. It excludes recordings, participant
 records, membership hashes, predictions, logs and private resource paths.
 
 Loading returns the same ``NormativeModel`` type. It does not need the producer's
 analysis directory. To load a copied archive, use
 ``Share.load(path, expected_sha256=retained_digest)``. Embedded hashes check
 internal consistency; an independently retained digest identifies the expected
-archive. Existing export destinations are never overwritten.
+archive.
+
+``output_dir`` is a reusable parent directory. For ``model_id="mkia83/test"``
+and ``version="0.1.0"``, exporting to ``bundles`` returns
+``bundles/mkia83/test/test-0.1.0.zip``. Rerunning the export replaces only that
+local archive by default. Pass ``overwrite=False`` to protect an existing
+archive; the resulting ``VersionConflictError`` identifies its path. Changing
+the version retains both archives, and different model IDs share the same parent.
+Replacement is atomic: export or validation failure preserves the previous
+archive. Parent directories and other files are retained. Previously exported
+bundles remain loadable at their original paths.
+
+Local replacement does not change publication rules. Hugging Face and Zenodo
+still reject different content submitted for an already published version;
+publish changed content under a new version.
 
 Publish and fetch a released model
 ----------------------------------
@@ -492,7 +506,7 @@ Share a child and retain its direct parent
                      "input_profiles": ["input_001"]}],
    }
    local_bundle = Share.export(
-       local_model, output_dir="local_bundle",
+       local_model, output_dir="bundles",
        model_id="your-account/sensor-meg-local", version="0.1.0",
        metadata=local_metadata, metadata_reviewed=True,
    )

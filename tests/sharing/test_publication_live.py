@@ -35,11 +35,18 @@ def retained_bundle(output, name, create):
         bundle = ModelBundle.model_validate_json(receipt.read_text())
         assert Share.validate(bundle).valid
         return bundle
+    archives = sorted(folder.glob("*/*/*.zip"))
     if (folder / "model.zip").exists():
+        archives.append(folder / "model.zip")
+    if archives:
         # Export succeeded but the local receipt was interrupted: verify those bytes.
-        model = Share.load(folder / "model.zip")
+        assert (
+            len(archives) == 1
+        ), "Ambiguous retained export; inspect the saved bundles."
+        path = archives[0]
+        model = Share.load(path)
         bundle = ModelBundle(
-            path=folder / "model.zip",
+            path=path,
             model_id=model.manifest.model_id,
             version=model.manifest.version,
             schema_version=model.manifest.schema_version,
@@ -49,6 +56,30 @@ def retained_bundle(output, name, create):
         bundle = create(folder)
     save_json(receipt, bundle.model_dump(mode="json"))
     return bundle
+
+
+@pytest.mark.parametrize("shared_fit", ["blr"], indirect=True)
+@pytest.mark.parametrize("legacy_path", [False, True])
+def test_retained_export_recovers_without_refitting(shared_fit, tmp_path, legacy_path):
+    import shutil
+
+    original = shared_fit[1]
+    folder = tmp_path / "reference"
+    path = (
+        folder / "model.zip"
+        if legacy_path
+        else folder / "test" / "pipeline" / "pipeline-0.1.0.zip"
+    )
+    path.parent.mkdir(parents=True)
+    shutil.copyfile(original.path, path)
+
+    def forbid_refit(folder):
+        pytest.fail("A retained archive must not be fitted or exported again.")
+
+    restored = retained_bundle(tmp_path, "reference", forbid_refit)
+    assert restored.path == path
+    assert restored.bundle_sha256 == original.bundle_sha256
+    assert retained_bundle(tmp_path, "reference", forbid_refit) == restored
 
 
 @pytest.mark.hf_live
@@ -94,6 +125,7 @@ def test_live_public_hbr_reference_and_child(
             version=release_version,
             metadata=PUBLIC,
             metadata_reviewed=True,
+            overwrite=False,
         )
 
     def fit_reference(folder):

@@ -17,7 +17,13 @@ def test_review_and_overwrite(fitted, metadata, tmp_path):
     out = export(fitted[0], metadata, tmp_path / "out")
     before = out.path.read_bytes()
     with pytest.raises(VersionConflictError):
-        export(fitted[0], metadata, tmp_path / "out")
+        export_model(
+            fitted[0],
+            metadata=metadata,
+            output_dir=tmp_path / "out",
+            metadata_reviewed=True,
+            overwrite=False,
+        )
     assert out.path.read_bytes() == before
 
 
