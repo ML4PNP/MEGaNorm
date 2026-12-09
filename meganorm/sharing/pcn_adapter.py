@@ -749,7 +749,10 @@ def export_state(model, manifest, root, max_bytes):
     if (
         set(model.regression_models) != names
         or set(model.outscalers) != names
-        or any(type(model[name]) is not cls for name in names)
+        or list(model.response_vars) != [r.name for r in manifest.responses]
+        or any(
+            type(model[name]) is not cls or model[name].name != name for name in names
+        )
         or type(model.template_regression_model) is not cls
     ):
         reject()

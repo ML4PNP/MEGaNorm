@@ -15,6 +15,7 @@ import shutil
 import subprocess
 import sys
 import time as clock
+from typing import TYPE_CHECKING, overload
 from uuid import uuid4
 from urllib.parse import quote
 
@@ -22,6 +23,14 @@ from ._slurm_layout import participant_dir, arm_launch
 from ._processing import WorkerFailure
 from ._worker import prepare_task, read_attempt, _write_json
 from meganorm.utils.parallel import _slurm_job_id, _slurm_state, _FAILED_STATES
+
+if TYPE_CHECKING:
+    from ._detached import DetachedRun
+    from ._model_run import ModelRun
+    from .datasets import Dataset
+    from .modeling import NormativeModel
+    from .pipeline import Pipeline
+    from .results import FeatureDataset
 
 
 class Executor(ABC):
@@ -119,8 +128,50 @@ class SlurmExecutor(Executor):
             ):
                 raise ValueError(f"Invalid SLURM {name}.")
 
-    def submit(self, pipeline, datasets, *, coordinator_time=None):
-        """Hand a pipeline to a SLURM coordinator and return its durable handle."""
+    @overload
+    def submit(
+        self,
+        pipeline: "Pipeline",
+        datasets: "Dataset | Sequence[Dataset]",
+        *,
+        coordinator_time: str | None = None,
+    ) -> "DetachedRun": ...
+
+    @overload
+    def submit(
+        self,
+        model: "NormativeModel",
+        features: "FeatureDataset",
+        *,
+        responses: Sequence[str],
+        batch_size: int = 1,
+        test_data: "FeatureDataset | None" = None,
+        train_fraction: float | None = 0.8,
+        random_state: int = 42,
+    ) -> "ModelRun": ...
+
+    def submit(self, *args, **kwargs):
+        """Submit (pipeline, datasets) for extraction or (model, features) for HBR.
+
+        Extraction accepts coordinator_time. Fitting requires responses and
+        accepts batch_size, test_data, train_fraction and random_state.
+        Both handles can be reopened using the original run output directory.
+        """
+        from .modeling import NormativeModel
+        from .pipeline import Pipeline
+
+        target = args[0] if args else kwargs.get("pipeline", kwargs.get("model"))
+        if isinstance(target, Pipeline):
+            return self._submit_pipeline(*args, **kwargs)
+        if isinstance(target, NormativeModel):
+            from ._model_run import submit_fit
+
+            return submit_fit(self, *args, **kwargs)
+        raise TypeError(
+            "submit() expects a Pipeline or NormativeModel as its first argument."
+        )
+
+    def _submit_pipeline(self, pipeline, datasets, *, coordinator_time=None):
         from ._slurm_run import run_slurm
 
         deadline = (
@@ -138,10 +189,19 @@ class SlurmExecutor(Executor):
 
     @staticmethod
     def open_run(output_dir):
-        """Open the current detached run without submitting jobs."""
+        """Reopen an extraction or HBR fit from its run directory in a project."""
         from ._detached import DetachedRun
 
-        return DetachedRun.open(output_dir)
+        root = Path(output_dir).expanduser().resolve()
+        if (root / ".meganorm-fit").exists():
+            if (root / ".meganorm-slurm" / "current.json").is_file():
+                raise ValueError(
+                    f"Ambiguous run directory contains both extraction and model checkpoints: {root}"
+                )
+            from ._model_run import ModelRun
+
+            return ModelRun.open(root)
+        return DetachedRun.open(root)
 
     def check_environment(self):
         for name in ("sbatch", "sacct", "squeue", "scancel"):

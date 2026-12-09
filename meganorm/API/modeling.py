@@ -1,5 +1,6 @@
 """Data validation and local normative-model orchestration."""
 
+from dataclasses import dataclass
 import copy
 import shutil
 import json
@@ -75,6 +76,17 @@ def _validate_responses(responses):
         raise ValueError(
             "Response names must be unique ignoring case to prevent saved model overwrites."
         )
+
+
+@dataclass
+class _FitPlan:
+    train: object
+    test: object
+    responses: tuple
+    participants: pd.DataFrame
+    summary: dict
+    provenance: _FitProvenance
+    units: dict
 
 
 class NormativeModel:
@@ -219,6 +231,33 @@ class NormativeModel:
         cohort nor a split, fit all eligible participants and return no holdout
         predictions. A wrapper cannot silently refit after a successful fit.
         """
+        plan = self._prepare_fit(
+            data, responses, test_data, train_fraction, random_state
+        )
+        self._prepare_fit_outputs(data, test_data)
+        train, test = plan.train, plan.test
+        root = self.output_dir
+        training_runtime = capture_runtime_versions()
+        model = nm_model_train(
+            train=train,
+            test=test,
+            project_dir=str(root),
+            experiment_name=self.name,
+            template_regression_model=copy.deepcopy(self.estimator),
+            model_name=self.name,
+            inscaler_method=self.input_scaler,
+            outscaler_method=self.output_scaler,
+            if_parallel=False,
+            if_cross_validate=False,
+            if_evaluate_models=self.evaluate,
+            if_save_models=self.save_models,
+            if_save_plots=self.save_plots,
+            return_model=True,
+            save_results=self.evaluate,
+        )
+        return self._finish_fit(plan, model, training_runtime)
+
+    def _prepare_fit(self, data, responses, test_data, train_fraction, random_state):
         if self._fitted:
             raise RuntimeError(
                 "This wrapper is already fitted; create another analysis."
@@ -358,7 +397,67 @@ class NormativeModel:
                     raise ValueError(
                         f"Unseen test batch labels for {col}: {sorted(unseen)}. Choose a supported split or use the advanced transfer workflow."
                     )
+        participants = pd.DataFrame(
+            [(i, "train", None) for i in train_ids]
+            + [(i, "test", None) for i in test_ids]
+            + [
+                (i, "excluded", "missing/nonfinite selected model values")
+                for i in excluded + test_excluded
+            ],
+            columns=["participant_id", "split", "exclusion_reason"],
+        ).set_index("participant_id")
+        summary = dict(
+            input=len(frame)
+            + len(excluded)
+            + (len(test_frame) + len(test_excluded) if test_frame is not None else 0),
+            eligible=len(train_ids) + len(test_ids),
+            excluded=len(excluded) + len(test_excluded),
+            train=len(train_ids),
+            test=len(test_ids),
+            covariates=list(self.covariates),
+            batch_effects=list(self.batch_effects),
+            responses=list(responses),
+            participant_id=self.participant_id,
+            train_fraction=train_fraction,
+            random_state=random_state,
+            missing=self.missing,
+            input_scaler=self.input_scaler,
+            output_scaler=self.output_scaler,
+            evaluate=self.evaluate,
+        )
+        fit_provenance = _FitProvenance(
+            provenance,
+            test_provenance,
+            tuple((str(index), row.split) for index, row in participants.iterrows()),
+            (
+                provenance.fitting_keys(
+                    data.data,
+                    self.participant_id,
+                    [source_train_ids[index] for index in train_ids],
+                )
+                if provenance
+                else frozenset()
+            ),
+            frozenset().union(
+                *[
+                    _known_ids(
+                        source.data if isinstance(source, FeatureDataset) else source,
+                        self.participant_id,
+                    )
+                    for source in (data, test_data)
+                    if source is not None
+                ]
+            ),
+            frozenset(source_train_ids[index] for index in train_ids),
+        )
+        return _FitPlan(
+            train, test, responses, participants, summary, fit_provenance, units
+        )
+
+    def _prepare_fit_outputs(self, data, test_data):
         root = self.output_dir
+        if (root / ".meganorm-fit").exists():
+            raise ValueError("This output directory belongs to a detached fit.")
         managed = [
             "Normative_models",
             "predictions.csv",
@@ -400,57 +499,17 @@ class NormativeModel:
                 else:
                     shutil.rmtree(path)
         root.mkdir(parents=True, exist_ok=True)
-        training_runtime = capture_runtime_versions()
-        model = nm_model_train(
-            train=train,
-            test=test,
-            project_dir=str(root),
-            experiment_name=self.name,
-            template_regression_model=copy.deepcopy(self.estimator),
-            model_name=self.name,
-            inscaler_method=self.input_scaler,
-            outscaler_method=self.output_scaler,
-            if_parallel=False,
-            if_cross_validate=False,
-            if_evaluate_models=self.evaluate,
-            if_save_models=self.save_models,
-            if_save_plots=self.save_plots,
-            return_model=True,
-            save_results=self.evaluate,
-        )
+
+    def _finish_fit(self, plan, model, training_runtime, *, write=True):
+        train, test, responses = plan.train, plan.test, plan.responses
+        participants, summary = plan.participants, plan.summary
+        provenance = plan.provenance.training
+        root = self.output_dir
         prediction = z_scores = metrics = None
         if test is not None:
             prediction, z_scores, metrics = extract_test_outputs(
                 model, test, responses, evaluate=self.evaluate
             )
-        participants = pd.DataFrame(
-            [(i, "train", None) for i in train_ids]
-            + [(i, "test", None) for i in test_ids]
-            + [
-                (i, "excluded", "missing/nonfinite selected model values")
-                for i in excluded + test_excluded
-            ],
-            columns=["participant_id", "split", "exclusion_reason"],
-        ).set_index("participant_id")
-        summary = dict(
-            input=len(frame)
-            + len(excluded)
-            + (len(test_frame) + len(test_excluded) if test_frame is not None else 0),
-            eligible=len(train_ids) + len(test_ids),
-            excluded=len(excluded) + len(test_excluded),
-            train=len(train_ids),
-            test=len(test_ids),
-            covariates=list(self.covariates),
-            batch_effects=list(self.batch_effects),
-            responses=list(responses),
-            participant_id=self.participant_id,
-            train_fraction=train_fraction,
-            random_state=random_state,
-            missing=self.missing,
-            input_scaler=self.input_scaler,
-            output_scaler=self.output_scaler,
-            evaluate=self.evaluate,
-        )
         paths = {"model_outputs": root / "Normative_models"}
         for label, table in [
             ("predictions", prediction),
@@ -460,10 +519,12 @@ class NormativeModel:
         ]:
             if table is not None:
                 path = root / f"{label}.csv"
-                table.to_csv(path)
+                if write:
+                    table.to_csv(path)
                 paths[label] = path
         paths["summary"] = root / "analysis_summary.json"
-        paths["summary"].write_text(json.dumps(summary, indent=2), encoding="utf-8")
+        if write:
+            paths["summary"].write_text(json.dumps(summary, indent=2), encoding="utf-8")
         for folder in ["model", "results", "plots"]:
             path = root / "Normative_models" / folder
             if path.exists():
@@ -475,32 +536,8 @@ class NormativeModel:
         self._provenance = provenance
         self._training_runtime = training_runtime
         self._fit_contract = json.dumps(summary, sort_keys=True, allow_nan=False)
-        self._units = units
-        self._fit_provenance = _FitProvenance(
-            provenance,
-            test_provenance,
-            tuple((str(index), row.split) for index, row in participants.iterrows()),
-            (
-                provenance.fitting_keys(
-                    data.data,
-                    self.participant_id,
-                    [source_train_ids[index] for index in train_ids],
-                )
-                if provenance
-                else frozenset()
-            ),
-            frozenset().union(
-                *[
-                    _known_ids(
-                        source.data if isinstance(source, FeatureDataset) else source,
-                        self.participant_id,
-                    )
-                    for source in (data, test_data)
-                    if source is not None
-                ]
-            ),
-            frozenset(source_train_ids[index] for index in train_ids),
-        )
+        self._units = plan.units
+        self._fit_provenance = plan.provenance
         return NormativeResults(
             model,
             train,

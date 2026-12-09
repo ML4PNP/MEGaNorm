@@ -178,6 +178,10 @@ def run_slurm(
 ):
     """Run inside the output lock. Only the coordinator writes run state."""
     root = pipeline.output_dir
+    if (root / ".meganorm-fit").exists():
+        raise ValueError(
+            "This directory contains a detached model fit. Choose a separate feature run directory."
+        )
     store = root / ".meganorm-slurm"
     pointer = store / "current.json"
     restoring = datasets is None

@@ -7,7 +7,10 @@ from meganorm.src.featureExtraction import feature_extract
 pytestmark = pytest.mark.integration
 
 
-def test_feature_extract_consumes_fitted_specparam_group_and_recovers_alpha_peak():
+@pytest.mark.parametrize("layout", [None, "all"])
+def test_feature_extract_consumes_fitted_specparam_group_and_recovers_alpha_peak(
+    layout,
+):
     freqs = np.arange(2.0, 25.5, 0.5)
     background = 1.0 / freqs
     alpha_peak = 0.8 * np.exp(-0.5 * ((freqs - 10.0) / 0.8) ** 2)
@@ -49,7 +52,7 @@ def test_feature_extract_consumes_fitted_specparam_group_and_recovers_alpha_peak
         channel_names=["MEG001"],
         individualized_band_ranges={"Alpha": (-2.0, 2.0)},
         device="FIF",
-        which_layout=None,
+        which_layout=layout,
         which_sensor={"meg": True, "eeg": False},
         aperiodic_mode="fixed",
         min_r_squared=0.0,
@@ -58,11 +61,14 @@ def test_feature_extract_consumes_fitted_specparam_group_and_recovers_alpha_peak
         freq_range_high=25,
     )
 
+    channel = layout or "MEG001"
+    for name in ("Exponent", "Offset"):
+        assert np.isfinite(result.loc["sub-01", f"{name}____{channel}"])
     assert result.index.tolist() == ["sub-01"]
-    assert result.loc["sub-01", "Peak_Center__Alpha__MEG001"] == pytest.approx(
+    assert result.loc["sub-01", f"Peak_Center__Alpha__{channel}"] == pytest.approx(
         10.0, abs=0.5
     )
     assert np.isfinite(
-        result.loc["sub-01", "OriginalPSD_Canonical_Absolute_Power__Alpha__MEG001"]
+        result.loc["sub-01", f"OriginalPSD_Canonical_Absolute_Power__Alpha__{channel}"]
     )
     assert aperiodic is None

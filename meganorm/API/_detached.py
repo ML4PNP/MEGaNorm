@@ -69,6 +69,45 @@ def _lookup(name, since):
     return ids.pop()
 
 
+def _scheduler_states(jobs):
+    """Resolve job IDs in bounded queries and verify each unique submission name."""
+    names = {job["id"]: job["name"] for job in jobs}
+    states = {}
+
+    def record(output):
+        for line in output.splitlines():
+            fields = line.split("|")
+            if len(fields) >= 3 and fields[1] and names.get(fields[0]) == fields[2]:
+                states[fields[0]] = _slurm_state(fields[1])
+
+    ids = list(names)
+    for start in range(0, len(ids), 200):
+        group = ids[start : start + 200]
+        reply = executors._command(
+            [
+                "sacct",
+                "-nXP",
+                "--jobs",
+                ",".join(group),
+                "--format=JobIDRaw,State,JobName%64",
+            ],
+            timeout=3,
+        )
+        record(reply.stdout)
+        missing = [job for job in group if job not in states]
+        if missing:
+            reply = executors._command(
+                ["squeue", "-h", "--jobs", ",".join(missing), "-o", "%i|%T|%j"],
+                timeout=3,
+            )
+            record(reply.stdout)
+    return states
+
+
+def _scheduler_state(job):
+    return _scheduler_states([job]).get(job["id"], "UNKNOWN")
+
+
 class _Progress:
     """Checkpoint counts on the coordinator so notebook polling costs O(cohorts)."""
 
@@ -447,42 +486,13 @@ class DetachedRun:
                     _write_json(path, job)
         return job
 
-    def _scheduler_state(self, job):
-        result = executors._command(
-            [
-                "sacct",
-                "-nXP",
-                "--jobs",
-                job["id"],
-                "--format=JobIDRaw,State,JobName%64",
-            ],
-            timeout=3,
-        )
-        for line in result.stdout.splitlines():
-            fields = line.split("|")
-            if (
-                len(fields) >= 3
-                and fields[0] == job["id"]
-                and fields[2] == job["name"]
-                and fields[1]
-            ):
-                return _slurm_state(fields[1])
-        queue = executors._command(
-            ["squeue", "-h", "--jobs", job["id"], "-o", "%i|%T|%j"], timeout=3
-        )
-        for line in queue.stdout.splitlines():
-            fields = line.split("|")
-            if len(fields) == 3 and fields[0] == job["id"] and fields[2] == job["name"]:
-                return _slurm_state(fields[1])
-        return "UNKNOWN"
-
     def _state(self):
         end = self.file("outcome.json")
         if end.is_file():
             return _read(end)
         try:
             job = self._identity(wait=False)
-            scheduler = self._scheduler_state(job)
+            scheduler = _scheduler_state(job)
         except BlockingIOError:
             return dict(state="SUBMITTING")
         except CoordinationError as error:
@@ -634,7 +644,7 @@ class DetachedRun:
                     continue
                 if reply.returncode:
                     try:
-                        job_state = self._scheduler_state({"name": name, "id": job_id})
+                        job_state = _scheduler_state({"name": name, "id": job_id})
                     except CoordinationError:
                         job_state = "UNKNOWN"
                     if job_state not in _FAILED_STATES | {"COMPLETED"}:

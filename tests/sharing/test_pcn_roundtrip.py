@@ -228,3 +228,64 @@ def test_blr_scaler_and_basis_definitions_roundtrip(tmp_path, setting):
         rtol=1e-6,
         atol=1e-8,
     )
+
+
+def test_two_idp_reference_and_single_cohort_child(tmp_path):
+    from pcntoolkit import HBR
+    from meganorm.API import NormativeModel
+    from meganorm.sharing.errors import PrivacyError
+    from support.features import PUBLIC, features
+    from support.adaptation import local_features
+
+    names = ["Exponent____all", "Offset____all"]
+    reference = features(tmp_path / "cohorts", responses=names)
+    train, test = reference.train_test_split(stratify=["sex", "site"])
+    model = NormativeModel(
+        estimator=HBR(chains=2, cores=1, draws=15, tune=15, progressbar=False),
+        covariates=["age"],
+        batch_effects=["sex", "site"],
+        output_dir=tmp_path / "reference",
+        save_plots=False,
+    )
+    model.fit(train, responses=names, test_data=test, train_fraction=None)
+
+    def verify_bundle(model, held_out, version_name):
+        original = model.predict(held_out)
+        bundle = Share.export(
+            model,
+            output_dir=tmp_path / version_name,
+            model_id="test/" + version_name,
+            version="0.1.0",
+            metadata=PUBLIC,
+            metadata_reviewed=True,
+        )
+        loaded = Share.load(bundle)
+        assert [response.name for response in loaded.manifest.responses] == names
+        restored = loaded.predict(held_out)
+        for label in ("predictions", "z_scores"):
+            before, after = getattr(original, label), getattr(restored, label)
+            assert before.index.equals(held_out.data.index) and before.index.equals(
+                after.index
+            )
+            assert list(after) == list(before) == names
+            for name in names:
+                np.testing.assert_allclose(
+                    before[name], after[name], rtol=1e-6, atol=1e-8, equal_nan=False
+                )
+        return loaded
+
+    loaded = verify_bundle(model, test, "parent")
+    local = local_features(tmp_path / "local", loaded)
+    calibration, evaluation = local.train_test_split(stratify=["sex", "site"])
+    child = loaded.transfer(calibration, output_dir=tmp_path / "adapt")
+    verify_bundle(child, evaluation, "child")
+    model._backend.regression_models[names[0]] = model._backend[names[1]]
+    with pytest.raises(PrivacyError):
+        Share.export(
+            model,
+            output_dir=tmp_path / "swapped",
+            model_id="test/swapped",
+            version="0.1.0",
+            metadata=PUBLIC,
+            metadata_reviewed=True,
+        )

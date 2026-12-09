@@ -62,9 +62,12 @@ job and the kernel can shut down immediately.
 
 .. code-block:: python
 
+   from pathlib import Path
    from meganorm.API import Pipeline, SlurmExecutor
 
-   pipeline = Pipeline(config=config, output_dir=work / "reference_features")
+   project_dir = Path("/shared/path/to/meg-project")
+
+   pipeline = Pipeline(config=config, output_dir=project_dir / "features" / "reference")
    executor = SlurmExecutor(memory="8G", time="05:00:00")
    run = executor.submit(pipeline, datasets, coordinator_time="1-00:00:00")
    print(run.status())
@@ -81,9 +84,12 @@ In a fresh kernel, supply just the output directory:
 
 .. code-block:: python
 
+   from pathlib import Path
    from meganorm.API import SlurmExecutor
 
-   run = SlurmExecutor.open_run(work / "reference_features")
+   project_dir = Path("/shared/path/to/meg-project")
+
+   run = SlurmExecutor.open_run(project_dir / "features" / "reference")
    print(run.status())
    features = run.collect()
 
@@ -116,7 +122,7 @@ to append a cohort.
 
 .. code-block:: python
 
-   run = SlurmExecutor.open_run(work / "reference_features")
+   run = SlurmExecutor.open_run(project_dir / "features" / "reference")
    run.resubmit()  # retry eligible participants using the latest accepted settings
    print(run.status())
    features = run.collect()
@@ -138,6 +144,40 @@ parent-child relationships to the latest unambiguous revision and uses its
 accepted settings. Keep the legacy directories on disk because validated
 outputs can still reference them. If several branches compete, the error lists
 their output directories so you can select the intended scientific state.
+
+Detached HBR fitting
+--------------------
+
+Keep extraction and model runs under one project directory. Pass the pipeline
+and datasets to ``submit()`` for extraction, or the model and collected features
+for fitting. Choose an empty directory for a new fit. All response
+batches use the same participant split and scientific settings. In the
+:download:`parallel execution tutorial <../../notebooks/parallel_execution_tutorial.ipynb>`,
+the model includes every IDP returned by extraction.
+
+.. code-block:: python
+
+   from pcntoolkit import HBR
+   from meganorm.API import NormativeModel, SlurmExecutor
+
+   model_dir = project_dir / "models" / "reference"
+   model = NormativeModel(
+       estimator=HBR(chains=4, cores=2), covariates=["age"],
+       batch_effects=["sex", "site"], output_dir=model_dir, save_plots=False,
+   )
+   fit = SlurmExecutor(cpus_per_task=2).submit(
+       model, features, responses=list(features.feature_names), batch_size=2,
+   )
+
+After submission returns you can close the kernel. In a fresh kernel, import
+``SlurmExecutor`` and reopen the same directory with ``fit = SlurmExecutor.open_run(model_dir)``.
+Inspect ``fit.status()`` for each batch's responses, scheduler state, job ID
+and stderr path. Call ``model, results = fit.collect()`` to wait and validate
+the entire fit. Interrupting collection leaves active jobs running.
+``fit.resubmit()`` retries eligible failures and retains completed batches.
+``fit.cancel()`` requests cancellation of active jobs. Python checkpoints
+contain local training data. Only reopen your own trusted run directory.
+Use ``Share.export`` to create the portable model bundle.
 
 .. automodule:: meganorm.API.datasets
    :members: Dataset
