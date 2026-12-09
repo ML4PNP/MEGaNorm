@@ -102,18 +102,43 @@ def test_download_stops_before_writing_more_than_declared_size(tmp_path, monkeyp
 def sdk_boundary(monkeypatch):
     """Keep real SDK request construction; replace only HTTP and process launch."""
     import huggingface_hub.utils._http as sdk_http
+    from huggingface_hub import constants
     import subprocess
 
+    # Keep unrelated SDK user-agent discovery out of the mocked publication API.
+    monkeypatch.setattr(constants, "HF_HUB_DISABLE_TELEMETRY", True)
     for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
         monkeypatch.delenv(name, raising=False)
         monkeypatch.delenv(name.lower(), raising=False)
     requests = []
-    state = {"ignored": None, "verify_host": "huggingface.co", "fail_upload": False}
+    state = {
+        "ignored": None,
+        "verify_host": "huggingface.co",
+        "fail_upload": False,
+        "repo_exists": True,
+        "create_race": False,
+    }
     monkeypatch.setattr(sdk_http.time, "sleep", lambda seconds: None)
 
     def handler(request):
         request.read()
         requests.append(request)
+        if request.url.path == "/api/repos/create":
+            assert json.loads(request.content) == {
+                "name": "example",
+                "organization": "publisher",
+                "type": "model",
+                "visibility": "public",
+            }
+            state["repo_exists"] = True
+            return httpx.Response(
+                409 if state["create_race"] else 200,
+                json={"url": f"https://huggingface.co/{REPO}"},
+            )
+        if request.url.path.endswith("/auth-check/write"):
+            return httpx.Response(200)
+        if "/paths-info/" in request.url.path:
+            return httpx.Response(200, json=[])
         if request.url.path.endswith("/preupload/main"):
             return httpx.Response(
                 200,
@@ -170,6 +195,8 @@ def sdk_boundary(monkeypatch):
                 },
             )
         if request.url.path.endswith("/revision/main"):
+            if not state["repo_exists"]:
+                return httpx.Response(404, headers={"X-Error-Code": "RepoNotFound"})
             return httpx.Response(
                 200, json={"id": REPO, "sha": HEAD, "private": False, "gated": False}
             )
@@ -209,6 +236,97 @@ def operations():
             path_in_repo=PREFIX + "payload.json", path_or_fileobj=io.BytesIO(b"{}")
         ),
     ]
+
+
+@pytest.mark.parametrize(
+    "token,race",
+    [(None, False), (TOKEN, False), (TOKEN, True)],
+    ids=["environment", "explicit", "concurrent-create"],
+)
+def test_sdk_credentials_cover_creation_checks_and_upload_without_login(
+    sdk_boundary, monkeypatch, tmp_path, caplog, token, race
+):
+    from huggingface_hub import constants
+
+    state, requests, _ = sdk_boundary
+    state.update(repo_exists=False, create_race=race)
+    stored = tmp_path / "token"
+    stored.write_text("hf_CACHED_DUMMY")
+    monkeypatch.setattr(constants, "HF_TOKEN_PATH", str(stored))
+    monkeypatch.setenv("HF_TOKEN", "hf_ENVIRONMENT_DUMMY")
+    caplog.set_level(logging.DEBUG)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("A per-push token must not invoke SDK login or credential writes.")
+
+    monkeypatch.setattr(huggingface_hub, "login", forbidden)
+    monkeypatch.setattr(huggingface_hub, "auth_switch", forbidden)
+    import huggingface_hub._login as login
+
+    monkeypatch.setattr(login, "_set_active_token", forbidden)
+    monkeypatch.setattr(login, "_save_token", forbidden)
+    client = HuggingFaceTransport(token=token)
+    assert (
+        client.prepare_repository(REPO, create_repo=True, metadata_reviewed=True)
+        == HEAD
+    )
+    assert client._inventory(REPO, "1.0.0", HEAD) == {}
+    assert client._commit(REPO, HEAD, operations(), lambda commit: commit) == "c" * 40
+    expected = token or "hf_ENVIRONMENT_DUMMY"
+    hub_requests = [r for r in requests if r.url.host == "huggingface.co"]
+    assert all(
+        r.headers.get("authorization") == "Bearer " + expected for r in hub_requests
+    ), [
+        (r.url.path, r.headers.get("authorization") == "Bearer " + expected)
+        for r in hub_requests
+    ]
+    assert any(r.url.path == "/api/repos/create" for r in hub_requests)
+    assert any(r.url.path.endswith("/auth-check/write") for r in hub_requests)
+    assert any("/paths-info/" in r.url.path for r in hub_requests)
+    assert all(
+        "authorization" not in r.headers
+        for r in requests
+        if r.url.host != "huggingface.co"
+    )
+    assert stored.read_text() == "hf_CACHED_DUMMY"
+    assert TOKEN not in caplog.text and "hf_ENVIRONMENT_DUMMY" not in caplog.text
+
+
+def test_explicit_token_verifies_bytes_without_forwarding_credentials(
+    monkeypatch, tmp_path
+):
+    from meganorm.sharing import huggingface as module
+    from huggingface_hub import constants
+
+    monkeypatch.setattr(constants, "HF_HUB_DISABLE_TELEMETRY", True)
+    seen = []
+
+    def open_stream(request, timeout):
+        assert timeout == 60
+        seen.append(request)
+        data = io.BytesIO(b"ZIP")
+        data.headers = {}
+        return data
+
+    monkeypatch.setattr(
+        module, "build_opener", lambda *a: SimpleNamespace(open=open_stream)
+    )
+    client = HuggingFaceTransport(token=TOKEN)
+    path = client._fetch(REPO, PREFIX + "model.zip", HEAD, 3, tmp_path)
+    assert path.read_bytes() == b"ZIP"
+    request = seen[0]
+    assert request.get_header("Authorization") == "Bearer " + TOKEN
+    redirect = module._PublicRedirect()
+    same = redirect.redirect_request(request, None, 302, "Found", {}, request.full_url)
+    assert same.get_header("Authorization") == "Bearer " + TOKEN
+    for url in (
+        "https://storage.example/model.zip",
+        "https://huggingface.co:444/model.zip",
+    ):
+        off_origin = redirect.redirect_request(request, None, 302, "Found", {}, url)
+        assert off_origin.get_header("Authorization") is None
+        assert off_origin.get_header("Cookie") is None
+    assert len(seen) == 1
 
 
 @pytest.mark.parametrize("name", ["model.zip", "payload.json"])

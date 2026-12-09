@@ -70,6 +70,7 @@ def service(monkeypatch, tmp_path):
     monkeypatch.setattr(huggingface_hub, "HfApi", client)
     module = importlib.import_module("meganorm.sharing.huggingface")
     monkeypatch.setattr(module, "_open_public", hub.download)
+    monkeypatch.setattr(module, "_open_hub", hub.download)
 
     def commit(self, *args, **kwargs):
         return self._call(hub.create_commit, *args, **kwargs)

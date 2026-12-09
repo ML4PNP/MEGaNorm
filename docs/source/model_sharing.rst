@@ -190,29 +190,64 @@ publish changed content under a new version.
 Publish and fetch a released model
 ----------------------------------
 
-Install the optional sharing dependencies and authenticate with Hugging Face:
+Install the optional sharing dependencies:
 
 .. code-block:: bash
 
    python -m pip install --upgrade 'meganorm[sharing]'
-   hf auth login
 
 Sharing supports ``huggingface_hub>=2.5.0,<2.6.0``. This permits updates within
 2.5 while keeping one supported SDK series. Local modeling, export and loading
 do not require the Hub client. Restart an existing notebook kernel after
 upgrading the environment.
 
-Create a public, ungated model repository whose name matches the exported
-``model_id``. Your account must have write access. MEGaNorm checks the repository
-identity and access; it does not create repositories or change their visibility.
-Use the SDK's normal local authentication or ``HF_TOKEN`` outside your notebook.
-Never put credentials into model metadata or notebook cells.
+The first push creates a public model repository matching the exported
+``model_id`` by default. Existing public, ungated repositories are reused.
+MEGaNorm checks repository identity, visibility, gating and write access;
+existing private or gated repositories are rejected without changing their
+settings. Pass ``create_repo=False`` to require an existing repository.
 
-Publish the exported archive, then fetch the reference:
+If already authenticated through ``hf auth login`` or ``HF_TOKEN``, publish
+the exported archive with:
 
 .. code-block:: python
 
    reference_release = Share.push(bundle, metadata_reviewed=True)
+
+Alternatively, supply credentials for just this push from a notebook:
+
+.. code-block:: python
+
+   from getpass import getpass
+
+   reference_release = Share.push(
+       bundle,
+       token=getpass("Hugging Face access token: "),
+       metadata_reviewed=True,
+   )
+
+``Share.push`` is noninteractive. An explicit token is used for that push only;
+it does not invoke SDK login, change the active account or write to a credential
+cache or Git credential store. With ``token=None``, the SDK discovers credentials
+normally. Detached jobs can use ``HF_TOKEN`` supplied by their environment.
+Do not hard-code tokens or put them in model metadata. Hugging Face tokens are
+never supplied to Zenodo.
+
+The account and token need write permission for the destination model repository.
+Creating it also requires permission to create model repositories in that account
+or organization namespace. A token limited to writing an existing repository may
+lack creation permission; create the repository manually and grant write access,
+or use credentials with the required namespace permissions.
+
+Bundle validation and ``metadata_reviewed=True`` precede repository creation.
+``dry_run=True`` remains fully local, even with ``create_repo=True`` and a token.
+Authentication, missing-revision and network errors do not trigger creation.
+An interrupted first push can be retried with the same bundle and destination.
+
+Fetch the published reference:
+
+.. code-block:: python
+
    download_dir = "downloaded_models"
    loaded_model = Share.fetch(
        "your-account/sensor-meg-reference", version="0.1.0",

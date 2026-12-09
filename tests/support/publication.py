@@ -23,8 +23,13 @@ def install_hub(monkeypatch, hub):
     import huggingface_hub
     from meganorm.sharing import huggingface
 
-    monkeypatch.setattr(huggingface_hub, "HfApi", lambda **kwargs: hub)
+    def client(**kwargs):
+        hub.client_tokens.append(kwargs["token"])
+        return hub
+
+    monkeypatch.setattr(huggingface_hub, "HfApi", client)
     monkeypatch.setattr(huggingface, "_open_public", hub.download)
+    monkeypatch.setattr(huggingface, "_open_hub", hub.download)
     monkeypatch.setattr(
         huggingface.HuggingFaceTransport,
         "_create_commit",

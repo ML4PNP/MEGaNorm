@@ -1,8 +1,9 @@
 """Internal Hugging Face transport for validated model bundles.
 
-Only existing public, ungated model repositories are supported. Payload commits
-and release descriptors are separate. The publication coordinator verifies any
-optional Zenodo archive before supplying its reference.
+Only public, ungated model repositories are supported. The publication coordinator
+can create a missing repository after bundle validation and metadata review.
+Payload commits and release descriptors are separate. The coordinator verifies
+any optional Zenodo archive before supplying its reference.
 """
 
 from __future__ import annotations
@@ -109,7 +110,14 @@ class _UploadPolicyError(IntegrityError):
 class _PublicRedirect(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         _public_url(newurl)
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
+        redirected = super().redirect_request(req, fp, code, msg, headers, newurl)
+        target = urlsplit(newurl)
+        if redirected is not None and (
+            target.hostname != "huggingface.co" or target.port not in (None, 443)
+        ):
+            redirected.remove_header("Authorization")
+            redirected.remove_header("Cookie")
+        return redirected
 
 
 def _public_url(url):
@@ -129,6 +137,20 @@ def _open_public(url):
     # signed redirect URLs; only HTTPS targets without URL credentials are used.
     return build_opener(_PublicRedirect()).open(
         Request(_public_url(url), headers={"Accept-Encoding": "identity"}), timeout=60
+    )
+
+
+def _open_hub(url, *, token):
+    """Use one-push credentials only at the Hub origin, including redirects."""
+    from huggingface_hub.utils import build_hf_headers
+
+    target = urlsplit(_public_url(url))
+    if target.hostname != "huggingface.co" or target.port not in (None, 443):
+        raise IntegrityError("Credentials may only be sent to the Hub origin.")
+    headers = build_hf_headers(token=token, library_name="meganorm")
+    headers["Accept-Encoding"] = "identity"
+    return build_opener(_PublicRedirect()).open(
+        Request(url, headers=headers), timeout=60
     )
 
 
@@ -205,8 +227,10 @@ class HuggingFaceTransport:
     """Internal versioned transport using the optional supported Hub SDK.
 
     Credentials use the SDK's token argument or its usual local credential store.
-    The endpoint is fixed; downloads from public repositories are anonymous.
-    There is no repository creation, visibility change, overwrite, or deletion API.
+    The endpoint is fixed. An explicit token also authenticates verification
+    downloads at the Hub origin; off-origin redirects never receive it.
+    Repository creation is restricted to publication preparation. Existing
+    visibility, gating and published versions are never overwritten.
     """
 
     def __init__(self, *, token=None, limits=DEFAULT_LIMITS):
@@ -262,14 +286,30 @@ class HuggingFaceTransport:
                 )
         raise failure
 
-    def _head(self, repo_id, revision="main"):
-        info = self._call(
-            self._api.repo_info,
-            repo_id,
-            revision=revision,
-            repo_type="model",
-            timeout=30,
-        )
+    def _head(self, repo_id, revision="main", *, missing_ok=False):
+        from huggingface_hub.errors import RepositoryNotFoundError
+
+        missing = object()
+
+        def lookup():
+            try:
+                return self._api.repo_info(
+                    repo_id, revision=revision, repo_type="model", timeout=30
+                )
+            except RepositoryNotFoundError as error:
+                # This SDK exception also covers 401 and has gated subclasses.
+                # Only a repository-specific 404 permits a creation attempt.
+                if (
+                    missing_ok
+                    and type(error) is RepositoryNotFoundError
+                    and getattr(error.response, "status_code", None) == 404
+                ):
+                    return missing
+                raise
+
+        info = self._call(lookup)
+        if info is missing:
+            return None
         if (
             getattr(info, "id", None) != repo_id
             or getattr(info, "private", None) is not False
@@ -284,6 +324,43 @@ class HuggingFaceTransport:
                 "The provider returned a different revision than requested."
             )
         return commit
+
+    def prepare_repository(self, repo_id, *, create_repo, metadata_reviewed=False):
+        """Prepare the validated bundle's exact destination before publication."""
+        _reviewed(metadata_reviewed)
+        repo_id = self._repo(repo_id)
+        if type(create_repo) is not bool:
+            raise ValueError("create_repo must be a boolean.")
+        head = self._head(repo_id, missing_ok=True)
+        if head is None:
+            if not create_repo:
+                raise AuthorizationError(
+                    "Model repository is missing; create a public, ungated repository "
+                    "matching the bundle's model_id manually or enable create_repo=True."
+                )
+            denied = False
+            try:
+                self._call(
+                    self._api.create_repo,
+                    repo_id,
+                    repo_type="model",
+                    private=False,
+                    exist_ok=True,
+                )
+            except AuthorizationError:
+                denied = True
+            except VersionConflictError:
+                # A concurrent creator may have won. Verify its repository below.
+                pass
+            if denied:
+                raise AuthorizationError(
+                    "Repository creation was denied; check credentials and permission "
+                    "to create a model repository in the destination namespace, or "
+                    "create it manually and grant write access."
+                )
+            head = self._head(repo_id)
+        self._call(self._api.auth_check, repo_id, repo_type="model", write=True)
+        return head
 
     def preflight(self, repo_id, *, write=False):
         """Check repository visibility and, when requested, server-side write access.
@@ -328,17 +405,22 @@ class HuggingFaceTransport:
         return result
 
     def _fetch(self, repo_id, name, commit, size, work):
-        """Stream anonymously from an exact commit, bounding bytes before writes."""
+        """Stream an exact commit, bounding bytes and scoping any explicit token."""
         from huggingface_hub import hf_hub_url
 
         url = hf_hub_url(
             repo_id, name, revision=commit, repo_type="model", endpoint=ENDPOINT
         )
         target = work / Path(name).name
+        open_stream = (
+            (lambda: _open_hub(url, token=self._token))
+            if isinstance(self._token, str)
+            else (lambda: _open_public(url))
+        )
         try:
             with (
                 sanitized(),
-                self._call(_open_public, url) as src,
+                self._call(open_stream) as src,
                 target.open("xb") as dst,
             ):
                 if src.headers.get("Content-Encoding", "identity") != "identity":

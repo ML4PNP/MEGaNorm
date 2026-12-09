@@ -68,6 +68,8 @@ def _release(descriptor, archive, limits):
 def push(
     bundle,
     *,
+    create_repo=True,
+    token=None,
     state_dir=None,
     zenodo=None,
     previous=None,
@@ -88,8 +90,12 @@ def push(
     """
     path = bundle.path if isinstance(bundle, ModelBundle) else bundle
     expected_digest = bundle.bundle_sha256 if isinstance(bundle, ModelBundle) else None
-    if any(type(value) is not bool for value in (dry_run, recover_reserved)):
-        raise ValueError("dry_run and recover_reserved must be booleans.")
+    if any(
+        type(value) is not bool for value in (create_repo, dry_run, recover_reserved)
+    ):
+        raise ValueError("create_repo, dry_run and recover_reserved must be booleans.")
+    if token is not None and (not isinstance(token, str) or not token.strip()):
+        raise ValueError("token must be a non-empty string or None.")
     if not dry_run and metadata_reviewed is not True:
         raise PrivacyError("Review public metadata before publication.")
     if zenodo not in (None, "sandbox", "production"):
@@ -129,7 +135,7 @@ def push(
                 metadata_ready=metadata_reviewed is True,
                 zenodo=zenodo,
             )
-        hub = HuggingFaceTransport(limits=limits)
+        hub = HuggingFaceTransport(token=token, limits=limits)
         archive = (
             ZenodoTransport(environment=zenodo, limits=limits)
             if zenodo is not None
@@ -162,7 +168,9 @@ def push(
                         "Previous archive differs from the saved operation."
                     )
                 previous = journal.previous
-            head = hub.preflight(model_id, write=True)
+            head = hub.prepare_repository(
+                model_id, create_repo=create_repo, metadata_reviewed=True
+            )
             current = hub.read_publication_intent(model_id)
             completion = hub.read_completion(model_id, version)
             descriptor = hub.read_descriptor(

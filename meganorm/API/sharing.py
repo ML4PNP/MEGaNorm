@@ -270,6 +270,8 @@ class Share:
     def push(
         bundle,
         *,
+        create_repo=True,
+        token=None,
         zenodo=None,
         metadata_reviewed=False,
         dry_run=False,
@@ -281,7 +283,17 @@ class Share:
     ):
         """Publish an exported bundle to Hugging Face and optionally Zenodo.
 
-        Use an existing public, ungated Hub repository matching the model ID.
+        Publish to the exact model ID in a public, ungated Hub model repository.
+        By default, create_repo=True creates it if missing; create_repo=False
+        requires an existing repository. Existing visibility and gating settings
+        are never changed. Publishing needs write access, and first-time creation
+        also needs permission to create repositories in the destination namespace.
+
+        token=None uses the SDK's usual credentials (existing login or HF_TOKEN).
+        Supply a token string for this push only, for example via getpass() in a
+        notebook. This call never prompts, logs in, switches accounts or saves
+        credentials. The token is used only for Hugging Face, never Zenodo.
+
         Choose zenodo=None, "production" or "sandbox" before the first push of
         each version. Repeating the same request resumes or verifies that exact
         release. A new archived version of the same model uses its previous
@@ -292,6 +304,8 @@ class Share:
 
         return push(
             bundle,
+            create_repo=create_repo,
+            token=token,
             zenodo=zenodo,
             metadata_reviewed=metadata_reviewed,
             dry_run=dry_run,
