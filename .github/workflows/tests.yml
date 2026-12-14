@@ -45,6 +45,8 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           python -m pip install -e ".[dev,sharing]" "huggingface_hub==2.5.0"
+          python -m pip check
+          python -m pip list
 
       - name: Run test suite
         run: python -m pytest -q -m "not slow and not hf_live and not zenodo_live"
@@ -62,7 +64,10 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install package and test dependencies
-        run: python -m pip install -e ".[dev]"
+        run: |
+          python -m pip install -e ".[dev]"
+          python -m pip check
+          python -m pip list
       - name: Run HBR workflow and IRASA decomposition checks
         run: python -m pytest -q -m slow
 
@@ -78,6 +83,9 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install package and documentation dependencies
-        run: python -m pip install . -r docs/requirements.txt
+        run: |
+          python -m pip install . -r docs/requirements.txt
+          python -m pip check
+          python -m pip list
       - name: Build documentation with warnings treated as errors
         run: python -m sphinx -W --keep-going -b html docs/source docs/build/html
