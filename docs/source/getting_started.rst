@@ -48,7 +48,7 @@ in the actual table. Store ``participants.tsv`` as a tab-separated file.
        name="my_cohort",
        root="/path/to/dataset",
        demographics="participants.tsv",
-       participant_id="participant_id",
+       participant_id_column="participant_id",
        task="rest",
        extension=".fif",
        device="MEGIN",
@@ -58,7 +58,10 @@ in the actual table. Store ``participants.tsv`` as a tab-separated file.
 Replace ``root`` with your dataset directory. Set the task, file extension,
 device, and line frequency to match your recordings. The example uses MEGIN
 recordings with a 50 Hz line frequency. The participant table path is relative
-to the dataset directory. Choose an output directory outside your dataset.
+to the dataset directory. ``participant_id_column`` selects the column containing
+participant identifiers; the default is ``"participant_id"``. It does not rename
+IDs or the collected feature table's canonical index. Choose an output directory
+outside your dataset.
 
 2. Choose processing settings
 ---------------------------------
@@ -120,7 +123,6 @@ only as an example.
        chains=2,
        draws=500,
        tune=500,
-       progressbar=True,
    )
 
    model = NormativeModel(
@@ -136,6 +138,13 @@ only as an example.
    print(results.predictions.head())
    print(results.z_scores.head())
    print(results.metrics)
+
+Model operations (``fit``, ``predict``, ``transfer`` and ``extend``) accept
+``verbosity="normal"`` for concise progress, ``"quiet"`` for warnings and errors
+only, and ``"debug"`` for backend messages and configured sampling progress bars.
+The setting applies to that call and preserves scientific warnings. For example,
+``model.predict(test_features, verbosity="quiet")`` suppresses routine output.
+The settings of other calls are restored, even if an operation fails.
 
 The example uses 80% of eligible participants for training and the remainder
 for evaluation. Age must be numeric, and the selected model columns must have
@@ -163,7 +172,7 @@ Describe each cohort separately and pass their list to the pipeline:
        name="second_cohort",
        root="/path/to/second_dataset",
        demographics="participants.tsv",
-       participant_id="participant_id",
+       participant_id_column="participant_id",
        task="rest",
        extension=".fif",
        device="MEGIN",

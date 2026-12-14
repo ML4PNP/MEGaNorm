@@ -62,16 +62,27 @@ model=NormativeModel(estimator=HBR(chains=2,cores=1,draws=12,tune=12,progressbar
         )
 
     process(setup + """
-run=SlurmExecutor().submit(model,data,responses=names,batch_size=2)
+run=SlurmExecutor().submit(model,data,responses=names,batch_size=2,verbosity="quiet")
 assert run.status().job_id.tolist()==['1','2']
 """)
     root = tmp_path / "models" / "reference"
     run = SlurmExecutor.open_run(root)
+    assert (
+        json.loads((run.directory / "state.json").read_text())["verbosity"] == "quiet"
+    )
     assert run.status().responses.tolist() == [("zeta", "beta"), ("alpha",)]
     assert run.status().state.tolist() == ["PENDING", "PENDING"]
-    subprocess.run(
-        ["sh", str(commands / "1.sh")], check=True, cwd=tmp_path, timeout=360
+    worker = subprocess.run(
+        ["sh", str(commands / "1.sh")],
+        check=True,
+        cwd=tmp_path,
+        timeout=360,
+        capture_output=True,
+        text=True,
     )
+    assert "Sampling: []" not in worker.stderr
+    assert "Fitting models" not in worker.stdout
+    assert "MEGaNorm:" not in worker.stdout
     job = commands / "2.json"
     job.write_text(json.dumps([json.loads(job.read_text())[0], "OUT_OF_MEMORY"]))
     with pytest.raises(CoordinationError, match="Incomplete fit"):

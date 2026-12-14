@@ -478,7 +478,7 @@ def test_added_custom_fit_identity_is_not_certified(tmp_path, cohorts):
         estimator=BLR(),
         covariates=["age"],
         batch_effects=["site"],
-        participant_id="alias",
+        participant_id_column="alias",
         output_dir=tmp_path / "model",
         save_plots=False,
         evaluate=False,

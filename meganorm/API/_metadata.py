@@ -1,6 +1,34 @@
 """Explicit participant identities and one-to-one demographic joins."""
 
 import pandas as pd
+import warnings
+
+
+class _DefaultColumn(str):
+    """Distinguish the default from an explicitly supplied column name."""
+
+
+DEFAULT_ID_COLUMN = _DefaultColumn("participant_id")
+
+
+def resolve_id_column(column, legacy):
+    if legacy is not None:
+        if column is not DEFAULT_ID_COLUMN:
+            raise TypeError(
+                "Supply participant_id_column only, not both column keywords."
+            )
+        warnings.warn(
+            "participant_id is deprecated as a column selector; use participant_id_column. "
+            "The old keyword will be removed after one release.",
+            DeprecationWarning,
+            stacklevel=3,
+        )
+        column = legacy
+    if not isinstance(column, str) or not column.strip() or column != column.strip():
+        raise ValueError(
+            "participant_id_column must be a nonempty string without surrounding whitespace."
+        )
+    return str(column)
 
 
 def normalize_ids(frame, participant_id):

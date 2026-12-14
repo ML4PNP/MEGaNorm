@@ -15,8 +15,9 @@ import pandas as pd
 from pcntoolkit.regression_model.regression_model import RegressionModel
 from pcntoolkit.math_functions.scaler import Scaler
 from meganorm.src.normative_modeling import nm_model_train
+from meganorm.utils.model_output import model_operation, sampling_progress
 from .datasets import _path
-from ._metadata import normalize_ids
+from ._metadata import DEFAULT_ID_COLUMN, normalize_ids, resolve_id_column
 from ._pcntoolkit import extract_test_outputs, prepare_data
 from .results import FeatureDataset, NormativeResults, PredictionResults
 from ._provenance import (
@@ -98,6 +99,9 @@ class NormativeModel:
     distinct from normative_model.json, which stores native model metadata.
     New analyses in the same output directory warn and clear managed results
     after validation; an already fitted wrapper cannot be fitted again.
+    participant_id_column names the input table's identifier column or index,
+    defaulting to "participant_id". The old participant_id column keyword is
+    deprecated for one release; do not supply both names.
     """
 
     def __init__(
@@ -108,13 +112,14 @@ class NormativeModel:
         batch_effects: Sequence[str] = (),
         output_dir: str | Path,
         name: str = "meganorm",
-        participant_id: str = "participant_id",
+        participant_id_column: str = DEFAULT_ID_COLUMN,
         input_scaler: str = "standardize",
         output_scaler: str = "standardize",
         evaluate: bool = True,
         save_models: bool = True,
         save_plots: bool = True,
         missing: Literal["raise", "drop"] = "raise",
+        participant_id: str | None = None,
     ):
         if not isinstance(estimator, RegressionModel) or estimator.is_fitted:
             raise ValueError(
@@ -129,8 +134,7 @@ class NormativeModel:
             raise ValueError("missing must be 'raise' or 'drop'.")
         if not isinstance(name, str) or not name.strip():
             raise ValueError("name must be nonempty.")
-        if not isinstance(participant_id, str) or not participant_id.strip():
-            raise ValueError("participant_id must be nonempty.")
+        participant_id = resolve_id_column(participant_id_column, participant_id)
         _validate_scalers(input_scaler, output_scaler)
         self.output_dir = _path(output_dir)
         self.name, self.participant_id = name, participant_id
@@ -222,14 +226,35 @@ class NormativeModel:
             )
         return selected.loc[~bad], excluded
 
+    @property
+    def participant_id_column(self):
+        """Name of the input table's identifier column or index."""
+        return self.participant_id
+
+    @participant_id_column.setter
+    def participant_id_column(self, value):
+        self.participant_id = resolve_id_column(value, None)
+
+    @model_operation("Fit")
     def fit(
-        self, data, *, responses, test_data=None, train_fraction=0.8, random_state=42
+        self,
+        data,
+        *,
+        responses,
+        test_data=None,
+        train_fraction=0.8,
+        random_state=42,
+        verbosity="normal",
     ):
         """Fit, optionally splitting data or using an explicit held-out cohort.
 
         Explicit test_data requires train_fraction=None. With neither a test
         cohort nor a split, fit all eligible participants and return no holdout
         predictions. A wrapper cannot silently refit after a successful fit.
+
+        verbosity="normal" shows concise progress; "quiet" keeps warnings and
+        errors only; "debug" includes backend messages and configured sampling
+        progress bars. Console settings are restored after the call.
         """
         plan = self._prepare_fit(
             data, responses, test_data, train_fraction, random_state
@@ -254,6 +279,7 @@ class NormativeModel:
             if_save_plots=self.save_plots,
             return_model=True,
             save_results=self.evaluate,
+            verbosity=verbosity,
         )
         return self._finish_fit(plan, model, training_runtime)
 
@@ -660,7 +686,8 @@ class NormativeModel:
             "hbr-native", operation, has_batches=bool(self.batch_effects)
         )
 
-    def transfer(self, data, *, output_dir):
+    @model_operation("Transfer")
+    def transfer(self, data, *, output_dir, verbosity="normal"):
         """Adapt an HBR reference to local participants using reference-informed priors.
 
         Return an independent NormativeModel for local prediction and sharing.
@@ -669,10 +696,16 @@ class NormativeModel:
         must be present and finite; no rows are dropped. Use a new directory and
         separate participants for evaluation. Transferred models cannot be
         transferred or extended again through this interface.
+
+        verbosity="normal" shows concise progress; "quiet" keeps warnings and
+        errors only; "debug" includes backend messages and configured sampling
+        progress bars. Console settings are restored after the call.
         """
         from ._adaptation import adapt_model
 
-        return adapt_model(self, data, output_dir=output_dir, operation="transfer")
+        return adapt_model(
+            self, data, output_dir=output_dir, operation="transfer", verbosity=verbosity
+        )
 
     def diagnostics(self):
         """Return read-only HBR convergence summaries, one row per response.
@@ -717,7 +750,8 @@ class NormativeModel:
         result["divergences"] = result["divergences"].astype("Int64")
         return result
 
-    def extend(self, data, *, output_dir, n_synth_samples=None):
+    @model_operation("Extension")
+    def extend(self, data, *, output_dir, n_synth_samples=None, verbosity="normal"):
         """Extend an HBR reference using local and generated reference observations.
 
         Return a new NormativeModel with the same processing recipe. PCNToolkit
@@ -726,6 +760,10 @@ class NormativeModel:
         count is the parent's fitted-observation count. An explicit positive
         count changes the balance of reference and local data. The resulting
         model must retain all parent and local batch categories.
+
+        verbosity="normal" shows concise progress; "quiet" keeps warnings and
+        errors only; "debug" includes backend messages and configured sampling
+        progress bars. Console settings are restored after the call.
         """
         from ._adaptation import adapt_model
 
@@ -735,6 +773,7 @@ class NormativeModel:
             output_dir=output_dir,
             operation="extend",
             n_synth_samples=n_synth_samples,
+            verbosity=verbosity,
         )
 
     def _validated_input(self, data, operation):
@@ -770,7 +809,8 @@ class NormativeModel:
         validate_model_values(frame, (*self.covariates, *responses), self.batch_effects)
         return frame[required].copy()
 
-    def predict(self, data, *, output_dir=None):
+    @model_operation("Prediction")
+    def predict(self, data, *, output_dir=None, verbosity="normal"):
         """Predict and calculate z-scores without refitting or changing model state.
 
         Pipeline-fitted models require a compatible, unmodified FeatureDataset.
@@ -778,6 +818,10 @@ class NormativeModel:
         required for z-scores; missing/nonfinite values and unknown batch labels
         are rejected. Returns PredictionResults in input participant order and
         fitted response order. An optional new local directory receives CSVs.
+
+        verbosity="normal" shows concise progress; "quiet" keeps warnings and
+        errors only; "debug" includes backend messages and configured sampling
+        progress bars. Console settings are restored after the call.
         """
         frame = self._validated_input(data, "prediction")
         responses = tuple(self._backend.response_vars)
@@ -809,7 +853,8 @@ class NormativeModel:
                 train_fraction=None,
                 random_state=0,
             )
-            backend.predict(prepared)
+            with sampling_progress(backend, verbosity):
+                backend.predict(prepared)
             predictions, z_scores, _ = extract_test_outputs(
                 backend, prepared, responses, evaluate=False
             )

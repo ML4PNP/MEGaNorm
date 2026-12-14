@@ -227,7 +227,9 @@ def run_slurm(
             executor = SlurmExecutor(**resources)
         elif isinstance(executor, SlurmExecutor):
             executor = replace(executor, dataset_wise=resources["dataset_wise"])
-        datasets = [Dataset(**cohort["dataset"]) for cohort in state["cohorts"]]
+        datasets = [
+            Dataset._from_snapshot(cohort["dataset"]) for cohort in state["cohorts"]
+        ]
         manifests = [_manifest(cohort["records"]) for cohort in state["cohorts"]]
     else:
         manifests = [dataset.discover() for dataset in datasets]
@@ -432,7 +434,9 @@ def prepare_revision(pipeline, executor, handle, state, supplied, *, overwrite=F
         raise CoordinationError(state["fatal"])
     _check_mode(pipeline, executor)
     previous = {c["dataset"]["name"]: c for c in state["cohorts"]}
-    datasets = {name: Dataset(**c["dataset"]) for name, c in previous.items()}
+    datasets = {
+        name: Dataset._from_snapshot(c["dataset"]) for name, c in previous.items()
+    }
     updates = (
         {} if supplied is None else {d.name: d for d in pipeline._prepare_run(supplied)}
     )

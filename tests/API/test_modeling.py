@@ -411,3 +411,21 @@ def test_portable_scientific_response_name_can_be_saved(tmp_path, model_frame):
     )
 
     assert (results.paths["model"] / response / "regression_model.json").is_file()
+
+
+def test_custom_id_column_reaches_hbr_preparation_without_changing_ids(
+    tmp_path, model_frame
+):
+    from pcntoolkit import HBR
+
+    frame = model_frame.rename_axis("subject")
+    model = NormativeModel(
+        estimator=HBR(),
+        covariates=["age"],
+        batch_effects=["site"],
+        output_dir=tmp_path,
+        participant_id_column="subject",
+    )
+    plan = model._prepare_fit(frame, ["large"], None, None, 42)
+    assert list(plan.train.subject_ids.values) == list(frame.index)
+    assert model.participant_id_column == "subject"

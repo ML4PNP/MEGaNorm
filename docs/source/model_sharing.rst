@@ -263,6 +263,13 @@ returned release receipt for reproducible reuse and recovery.
 ``Share.fetch`` returns an ordinary fitted NormativeModel directly. Pass its
 Config to Pipeline and use its usual prediction or HBR adaptation methods.
 Recipients do not need the producer's output directory or participant data.
+Model operations accept ``verbosity="normal"`` (concise progress), ``"quiet"``
+(warnings and errors only), or ``"debug"`` (backend messages and configured
+sampling progress bars). These controls work identically for newly fitted and
+fetched models and do not change sampling parameters or the processing recipe.
+PyMC's repeated ``Sampling: []`` lines are informational messages about which
+random variables are resampled; an empty list does not mean empty predictions.
+They are hidden at the default verbosity.
 The name/version request resolves to exact source commits and a bundle digest.
 To reuse a previously retained exact receipt, call ``Share.fetch(reference_release)``.
 There is no implicit latest-version selection.
@@ -339,7 +346,13 @@ Choose the download directory with ``cache_dir=`` as above. If omitted, the
 default is ``~/.cache/meganorm/models``. It stores downloaded bundles and exact
 source receipts, not local recordings or predictions. Repeated fetches verify
 and reuse those files. Deleting them requires a new online download before
-offline reuse.
+offline reuse. New archives use the layout
+``downloaded_models/your-account/sensor-meg-reference-0.1.0.zip``: the account
+is the only directory above the archive, and its filename includes model name
+and version. Different models and versions coexist. The ``refs/`` directory
+holds verification receipts and coordination locks; retain it for offline fetch.
+Older cache layouts remain readable without another download. Conflicting
+archive content is rejected, never silently overwritten.
 
 .. code-block:: python
 

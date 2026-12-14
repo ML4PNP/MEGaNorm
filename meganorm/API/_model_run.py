@@ -18,6 +18,7 @@ import xarray as xr
 from pcntoolkit import HBR, NormativeModel as NativeModel, Runner
 
 from meganorm.sharing.versions import capture_runtime_versions
+from meganorm.utils.model_output import model_operation, model_output, sampling_progress
 from . import executors
 from ._detached import _gate, _lookup, _scheduler_states
 from ._worker import _digest, _write_json
@@ -44,6 +45,7 @@ def _save(directory, state):
     _write_json(directory / "state.json", state)
 
 
+@model_operation("Fit submission")
 def submit_fit(
     executor,
     model,
@@ -54,6 +56,7 @@ def submit_fit(
     test_data=None,
     train_fraction=0.8,
     random_state=42,
+    verbosity="normal",
 ):
     if not isinstance(model, NormativeModel) or not isinstance(model.estimator, HBR):
         raise ValueError("Detached fitting requires a MEGaNorm HBR model.")
@@ -108,6 +111,7 @@ def submit_fit(
             )
         state = dict(
             version=1,
+            verbosity=verbosity,
             root=str(root),
             responses=list(plan.responses),
             resources=asdict(executor),
@@ -127,22 +131,25 @@ def _run_batch(directory, attempt):
         raise ValueError("Worker runtime differs from submission.")
     output = directory / str(attempt)
     output.mkdir()
-    backend = NativeModel(
-        template_regression_model=model.estimator,
-        name=model.name,
-        inscaler=model.input_scaler,
-        outscaler=model.output_scaler,
-        savemodel=False,
-        saveplots=model.save_plots,
-        saveresults=False,
-        evaluate_model=model.evaluate,
-        save_dir=str(output),
-    )
-    runner = Runner(log_dir=str(output), temp_dir=str(output))
-    if test is None:
-        runner.get_fit_chunk_fn(backend, str(output))(train)
-    else:
-        runner.get_fit_predict_chunk_fn(backend, str(output))(train, test)
+    verbosity = _state(directory.parent).get("verbosity", "normal")
+    with model_output(verbosity, "Fit batch"):
+        backend = NativeModel(
+            template_regression_model=model.estimator,
+            name=model.name,
+            inscaler=model.input_scaler,
+            outscaler=model.output_scaler,
+            savemodel=False,
+            saveplots=model.save_plots,
+            saveresults=False,
+            evaluate_model=model.evaluate,
+            save_dir=str(output),
+        )
+        runner = Runner(log_dir=str(output), temp_dir=str(output))
+        with sampling_progress(backend, verbosity):
+            if test is None:
+                runner.get_fit_chunk_fn(backend, str(output))(train)
+            else:
+                runner.get_fit_predict_chunk_fn(backend, str(output))(train, test)
     responses = train.response_vars.values.tolist()
     if backend.response_vars != responses or any(
         backend[r].name != r or not backend[r].is_fitted for r in responses

@@ -6,6 +6,7 @@ from collections.abc import Mapping
 import pandas as pd
 from meganorm.utils.IO import _participant_directories, merge_datasets_with_glob
 from meganorm.utils.erp import ERPEventSpec, ERPMontageSettings
+from ._metadata import DEFAULT_ID_COLUMN, resolve_id_column
 
 _PATH_OPTIONS = {
     "empty_room_path",
@@ -50,6 +51,10 @@ class Dataset:
     Relative demographic and auxiliary paths are resolved against root. Device
     and line frequency follow the existing processing engine's inference rules.
     Participant-specific auxiliary directories use the exact recording folder IDs.
+    participant_id_column names the demographics column containing participant
+    identifiers (default "participant_id"); it is not an individual identifier.
+    The former participant_id keyword is accepted with a deprecation warning
+    for one release. Do not supply both column keywords.
     Optional units maps demographic measurement columns to unit labels (for
     example {"age": "years"}); generated IDPs require no manual declaration.
     """
@@ -62,19 +67,20 @@ class Dataset:
         task: str,
         extension: str,
         demographics: str | Path | None = None,
-        participant_id: str = "participant_id",
+        participant_id_column: str = DEFAULT_ID_COLUMN,
         device: str | None = None,
         line_freq: int | None = 50,
         options: Mapping[str, object] | None = None,
         erp_events: ERPEventSpec | Mapping | None = None,
         erp_montage: ERPMontageSettings | Mapping | None = None,
         units: Mapping[str, str] | None = None,
+        participant_id: str | None = None,
     ):
+        participant_id = resolve_id_column(participant_id_column, participant_id)
         for label, value in [
             ("name", name),
             ("task", task),
             ("extension", extension),
-            ("participant_id", participant_id),
         ]:
             if (
                 not isinstance(value, str)
@@ -148,6 +154,22 @@ class Dataset:
             for key, value in options.items()
         }
 
+    @property
+    def participant_id_column(self):
+        """Name of the demographics identifier column."""
+        return self.participant_id
+
+    @participant_id_column.setter
+    def participant_id_column(self, value):
+        self.participant_id = resolve_id_column(value, None)
+
+    @classmethod
+    def _from_snapshot(cls, settings):
+        """Read the stable extraction checkpoint fields without API warnings."""
+        settings = dict(settings)
+        settings["participant_id_column"] = settings.pop("participant_id")
+        return cls(**settings)
+
     @classmethod
     def from_dict(cls, name: str, settings: Mapping[str, object]) -> "Dataset":
         """Adapt legacy discovery settings without changing the legacy API."""
@@ -175,7 +197,7 @@ class Dataset:
             task=settings.pop("task"),
             extension=settings.pop("ending"),
             demographics=demographic_path,
-            participant_id=participant_id,
+            participant_id_column=participant_id,
             device=settings.pop("device_type", None),
             line_freq=settings.pop("line_freq", 50),
             erp_events=settings.pop("erp_events", None),

@@ -16,9 +16,10 @@ from meganorm.sharing.versions import capture_runtime_versions
 from ._pcntoolkit import prepare_data
 from ._provenance import _FitProvenance, _known_ids
 from .results import FeatureDataset
+from meganorm.utils.model_output import sampling_progress
 
 
-def _native_update(parent, local, *, operation, count, work, settings):
+def _native_update(parent, local, *, operation, count, work, settings, verbosity):
     """Use native statistical primitives while controlling ordering and outputs.
 
     PCNToolkit 1.4's NormativeModel.transfer/extend hard-code saving, plotting and
@@ -53,7 +54,9 @@ def _native_update(parent, local, *, operation, count, work, settings):
             x, batch, mapping, y, _ = child.extract_data(
                 local.sel(response_vars=response)
             )
-            child[response] = parent[response].transfer(x, batch, mapping, y)
+            with sampling_progress(parent, verbosity):
+                child[response] = parent[response].transfer(x, batch, mapping, y)
+            child[response].progressbar = parent[response].progressbar
         child.is_fitted = True
         child.postprocess(local)
         if child.savemodel:
@@ -90,7 +93,8 @@ def _native_update(parent, local, *, operation, count, work, settings):
             raise RuntimeError(
                 "PCNToolkit unexpectedly changed the combined observation count."
             )
-        child.fit(fitted)
+        with sampling_progress(child, verbosity):
+            child.fit(fitted)
     if (
         list(child.response_vars) != responses
         or list(child.covariates) != list(parent.covariates)
@@ -105,7 +109,9 @@ def _native_update(parent, local, *, operation, count, work, settings):
     return child
 
 
-def adapt_model(model, data, *, output_dir, operation, n_synth_samples=None):
+def adapt_model(
+    model, data, *, output_dir, operation, n_synth_samples=None, verbosity="normal"
+):
     """Validate and fit privately; publish the local directory only on success."""
     frame = model._validated_input(data, operation)
     if json.loads(model._lineage_json)["operation"] == "transfer":
@@ -215,6 +221,7 @@ def adapt_model(model, data, *, output_dir, operation, n_synth_samples=None):
             count=count,
             work=work,
             settings=model,
+            verbosity=verbosity,
         )
         provenance = (
             PortableProvenance(model.recipe, record._config_json)

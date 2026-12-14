@@ -21,7 +21,7 @@ from support.adaptation import local_features, export_child, assert_roundtrip
 
 @pytest.mark.parametrize("shared_fit", ["hbr-multi"], indirect=True)
 def test_transfer_preserves_transforms_and_parent_and_roundtrips_all_responses(
-    shared_fit, tmp_path
+    shared_fit, tmp_path, capsys
 ):
     parent, parent_bundle, _ = shared_fit
     local = local_features(tmp_path / "local", parent)
@@ -32,7 +32,9 @@ def test_transfer_preserves_transforms_and_parent_and_roundtrips_all_responses(
         for name in parent._backend.response_vars
     }
     local_before = local.data.copy(deep=True)
-    child = parent.transfer(local, output_dir=tmp_path / "child")
+    capsys.readouterr()
+    child = parent.transfer(local, output_dir=tmp_path / "child", verbosity="quiet")
+    assert capsys.readouterr().out == ""
     assert child.capabilities == ("predict",)
     assert child._fit_provenance.training is local._provenance
     assert child._backend.unique_batch_effects == {"sex": ["F", "M"], "site": ["C"]}
@@ -142,7 +144,7 @@ np.savez('actual.npz', predictions=result.predictions, z_scores=result.z_scores)
 
 @pytest.mark.parametrize("shared_fit", ["hbr"], indirect=True)
 def test_extension_uses_native_synthesis_and_supports_a_sequential_release(
-    shared_fit, tmp_path, monkeypatch
+    shared_fit, tmp_path, monkeypatch, capsys
 ):
     original, parent_bundle, _ = shared_fit
     parent = Share.load(parent_bundle)
@@ -164,7 +166,11 @@ def test_extension_uses_native_synthesis_and_supports_a_sequential_release(
     monkeypatch.setattr(Native, "synthesize", observe_synthesis)
     monkeypatch.setattr(Native, "fit", observe_fit)
     np.random.seed(100)
-    child = parent.extend(local, output_dir=tmp_path / "extended", n_synth_samples=64)
+    capsys.readouterr()
+    child = parent.extend(
+        local, output_dir=tmp_path / "extended", n_synth_samples=64, verbosity="quiet"
+    )
+    assert capsys.readouterr().out == ""
     assert calls == [
         ("synthesize", dict(n_samples=64, covariate_range_per_batch_effect=True)),
         ("fit", 96),

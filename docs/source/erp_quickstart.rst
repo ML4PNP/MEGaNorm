@@ -169,7 +169,7 @@ automatically. For several datasets, use
 logical conditions must match the shared component definitions and
 participant IDs must be unique across datasets. Optional demographics
 can be supplied through
-``Dataset(demographics=..., participant_id=...)``.
+``Dataset(demographics=..., participant_id_column=...)``.
 
 EEG amplitudes are in µV and latencies in ms. A column such as
 ``ERP__target__P300__peak_amplitude_uV__Pz`` identifies the condition,

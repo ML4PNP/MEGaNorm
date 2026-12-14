@@ -12,7 +12,7 @@ def dataset(tmp_path, text):
         task="rest",
         extension=".fif",
         demographics="participants.tsv",
-        participant_id="ID",
+        participant_id_column="ID",
     )
 
 

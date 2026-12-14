@@ -94,7 +94,7 @@ def test_custom_participant_identifier_is_checked_after_extraction(tmp_path):
         estimator=BLR(),
         covariates=["age"],
         batch_effects=["site"],
-        participant_id="local_id",
+        participant_id_column="local_id",
         output_dir=tmp_path / "fit",
         save_models=False,
         save_plots=False,

@@ -326,6 +326,13 @@ class Share:
         or an exact Zenodo version DOI/reference. Offline mode verifies a saved
         cache entry without contacting either service. Use the returned Config
         with Pipeline, then the ordinary predict/transfer/extend methods.
+
+        cache_dir selects a reusable parent directory (default
+        ~/.cache/meganorm/models). New downloads are saved as
+        owner/model-version.zip, for example
+        downloaded_models/your-account/example-model-0.1.0.zip. Different models
+        and versions coexist. Small verification records are kept in refs/;
+        retain them for offline fetch. Existing bundles and caches stay readable.
         """
         from meganorm.sharing.cache import fetch
 

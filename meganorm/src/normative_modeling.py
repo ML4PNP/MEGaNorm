@@ -1,5 +1,6 @@
 from pcntoolkit import NormativeModel, HBR, BLR, Runner
 from pcntoolkit import NormData
+from pcntoolkit.util.output import Output
 from tqdm.notebook import tqdm
 import matplotlib.pyplot as plt
 import pandas as pd
@@ -350,7 +351,7 @@ def prepare_nm_data(
             if any(roi in variable for roi in stripped_rois)
         ]
 
-    print("Number of response variables: ", len(response_vars))
+    Output.print("Number of response variables: {count}", count=len(response_vars))
 
     if which_subjects:
         df = df[df[subject_id_col_name].isin(which_subjects)]
@@ -605,6 +606,7 @@ def nm_model_train(
     *,
     return_model=False,
     save_results=True,
+    verbosity=None,
 ):
     """
     Fit a PCNtoolkit normative model, optionally in parallel across
@@ -702,10 +704,13 @@ def nm_model_train(
     )
 
     if not if_parallel:
-        if test is not None:
-            model.fit_predict(train, test)
-        else:
-            model.fit(train)
+        from meganorm.utils.model_output import sampling_progress
+
+        with sampling_progress(model, verbosity):
+            if test is not None:
+                model.fit_predict(train, test)
+            else:
+                model.fit(train)
 
     else:
         if not job_configs:

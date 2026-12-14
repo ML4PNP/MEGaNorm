@@ -768,7 +768,7 @@ def _aggregate_only(pipeline, executor, parent, state):
         handle.file("coordinator.json"),
         {**job, "log_dir": str(pipeline.output_dir / "logs")},
     )
-    datasets = [Dataset(**c["dataset"]) for c in state["cohorts"]]
+    datasets = [Dataset._from_snapshot(c["dataset"]) for c in state["cohorts"]]
     manifests = [_manifest(c["records"]) for c in state["cohorts"]]
     pending = store / "aggregate.json"
     try:

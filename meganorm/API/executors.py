@@ -149,6 +149,7 @@ class SlurmExecutor(Executor):
         test_data: "FeatureDataset | None" = None,
         train_fraction: float | None = 0.8,
         random_state: int = 42,
+        verbosity: str = "normal",
     ) -> "ModelRun": ...
 
     def submit(self, *args, **kwargs):
@@ -162,7 +163,8 @@ class SlurmExecutor(Executor):
         Without overwrite, an identical submission reconnects to its run and
         changed settings require open_run().resubmit(datasets=...) or a new
         output directory. Fitting requires responses and
-        accepts batch_size, test_data, train_fraction and random_state.
+        accepts batch_size, test_data, train_fraction, random_state and verbosity
+        ("quiet", "normal", or "debug") for worker console output.
         Both handles can be reopened using the original run output directory.
         """
         from .modeling import NormativeModel

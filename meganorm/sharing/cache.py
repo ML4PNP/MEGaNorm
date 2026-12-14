@@ -192,6 +192,21 @@ def _verify(path, entry, limits):
             )
 
 
+def _archive_path(root, entry):
+    owner, name = entry.model_id.split("/")
+    return root / owner / f"{name}-{entry.version}.zip"
+
+
+def _cached_path(root, entry):
+    path = _archive_path(root, entry)
+    if path.exists() or path.is_symlink():
+        return path
+    # Previously downloaded archives keep their verified receipt and remain
+    # usable offline. New downloads always use the readable model/version path.
+    legacy = root / "blobs" / entry.bundle_sha256 / "model.zip"
+    return legacy if legacy.exists() or legacy.is_symlink() else path
+
+
 def verify_fetched(value, limits=DEFAULT_LIMITS):
     """Verify a fetch result and its stored source receipt before model loading."""
     value = _parse(FetchedModel, value)
@@ -201,11 +216,15 @@ def verify_fetched(value, limits=DEFAULT_LIMITS):
         if document is None:
             raise IntegrityError("The fetch lock receipt is missing.")
         entry = _parse(CacheReceipt, document)
-        expected = (
-            receipt_path.parent.parent / "blobs" / entry.bundle_sha256 / "model.zip"
+        root = receipt_path.parent.parent
+        expected = value.path.absolute()
+        allowed = (
+            _archive_path(root, entry),
+            root / "blobs" / entry.bundle_sha256 / "model.zip",
         )
         if (
-            value.path.absolute() != expected
+            expected not in allowed
+            or receipt_path.parent.name != "refs"
             or value.source != entry.source
             or value.bundle_sha256 != entry.bundle_sha256
             or receipt_path.name != key(*entry.request) + ".json"
@@ -217,14 +236,20 @@ def verify_fetched(value, limits=DEFAULT_LIMITS):
     return entry
 
 
-def _promote(output, target):
+def _promote(output, target, entry, limits):
     # Raise outside the OS exception handler so private paths are not retained
     # in an exception context (including by a generator context manager).
+    exists = False
     try:
-        os.rename(output, target)
+        os.link(output, target)
+    except FileExistsError:
+        exists = True
     except OSError:
         pass
     else:
+        return
+    if exists:
+        _verify(target, entry, limits)
         return
     raise IntegrityError("The verified cache entry could not be stored.") from None
 
@@ -237,14 +262,16 @@ def fetch(
     A repo reference requires version. A completed release receipt permits exact
     archival fallback if Hugging Face is unavailable. Offline mode resolves only
     saved receipts, without importing or calling either provider's client.
+    New archives are stored at cache_dir/owner/model-version.zip; receipts and
+    locks live in cache_dir/refs. Older content-addressed caches remain readable.
     """
     if type(offline) is not bool:
         raise ValueError("offline must be a boolean.")
     request, pinned = _request(reference, version)
     root = private_root(cache_dir or Path.home() / ".cache" / "meganorm" / "models")
-    refs, blobs = private_root(root / "refs"), private_root(root / "blobs")
+    refs = private_root(root / "refs")
     receipt_path = refs / (key(*request) + ".json")
-    with locked(root, key(*request)):
+    with locked(refs, key(*request)):
         document = read_state(receipt_path)
         entry = None if document is None else _parse(CacheReceipt, document)
         if entry is not None:
@@ -254,7 +281,7 @@ def fetch(
                 raise IntegrityError(
                     "Cached reference differs from the requested release."
                 )
-            path = blobs / entry.bundle_sha256 / "model.zip"
+            path = _cached_path(root, entry)
             if path.exists() or path.is_symlink():
                 _verify(path, entry, limits)
                 return FetchedModel(
@@ -269,12 +296,12 @@ def fetch(
             )
         if entry is None:
             entry = _resolve(request, pinned, limits)
-        with locked(root, key("blob", entry.bundle_sha256)):
-            target = blobs / entry.bundle_sha256
-            path = target / "model.zip"
-            if target.exists() or target.is_symlink():
+        path = _archive_path(root, entry)
+        private_root(path.parent)
+        with locked(refs, key("archive", entry.model_id.casefold(), entry.version)):
+            if path.exists() or path.is_symlink():
                 _verify(path, entry, limits)
-            with TemporaryDirectory(prefix=".download-", dir=blobs) as temp:
+            with TemporaryDirectory(prefix=".download-", dir=path.parent) as temp:
                 output = Path(temp) / "ready"
                 if isinstance(entry.source, HuggingFaceReference):
                     hub = HuggingFaceTransport(token=False, limits=limits)
@@ -311,8 +338,7 @@ def fetch(
                         output_dir=output,
                     )
                 _verify(downloaded.path, entry, limits)
-                if not target.exists():
-                    _promote(output, target)
+                _promote(downloaded.path, path, entry, limits)
             write_state(receipt_path, entry.model_dump(mode="json"))
             return FetchedModel(
                 path=path,

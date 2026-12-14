@@ -24,6 +24,7 @@ def test_fetch_pins_version_and_offline_reuse_calls_neither_provider(
     bundle = bundles()
     release = push(bundle, tmp_path)
     result = fetch(release.model_id, tmp_path, version=release.version)
+    assert result.path == tmp_path / "cache" / "publisher" / "example-1.0.0.zip"
     assert result.path.read_bytes() == bundle.path.read_bytes()
     assert result.source.commit == release.huggingface.commit
     assert Share.load(result).manifest.model_id == release.model_id
@@ -123,7 +124,7 @@ def test_receipt_fallback_rejects_other_version(
     monkeypatch.setattr(HuggingFaceTransport, "read_descriptor", unavailable)
     with pytest.raises(IntegrityError):
         fetch(forged, tmp_path)
-    assert not list((tmp_path / "cache").rglob("model.zip"))
+    assert not list((tmp_path / "cache").rglob("*.zip"))
 
 
 def test_cache_receipt_cannot_relabel_a_different_repository(
@@ -181,12 +182,12 @@ def test_interrupted_cache_promotion_exposes_no_partial_entry(
     def fail(*args, **kwargs):
         raise OSError("PRIVATE_STORAGE_PATH")
 
-    monkeypatch.setattr(cache.os, "rename", fail)
+    monkeypatch.setattr(cache.os, "link", fail)
     with pytest.raises(IntegrityError) as caught:
         fetch(release, tmp_path)
     assert "PRIVATE_STORAGE_PATH" not in str(caught.value)
     assert caught.value.__context__ is None
-    assert not list((tmp_path / "cache").rglob("model.zip"))
+    assert not list((tmp_path / "cache").rglob("*.zip"))
     assert not list((tmp_path / "cache" / "refs").glob("*.json"))
 
 
@@ -252,4 +253,121 @@ def test_hub_only_availability_failure_has_no_archival_fallback(
     monkeypatch.setattr(ZenodoTransport, "__init__", forbidden)
     with pytest.raises(TransportError, match="Provider unavailable"):
         Share.fetch(release, cache_dir=tmp_path / "cache")
-    assert not list((tmp_path / "cache").rglob("model.zip"))
+    assert not list((tmp_path / "cache").rglob("*.zip"))
+
+
+def test_readable_archives_keep_models_and_versions_separate(
+    providers, bundles, manifest, tmp_path, monkeypatch
+):
+    from support.hub import HubService
+    from support.publication import install_hub
+
+    hub, _ = providers
+    originals = {}
+    for model_id, version in (
+        ("publisher/example", "1.0.0"),
+        ("publisher/example", "2.0.0"),
+        ("publisher/another", "1.0.0"),
+        ("another/example", "1.0.0"),
+    ):
+        if model_id != hub.repo_id:
+            hub = HubService(tmp_path)
+            hub.repo_id = model_id
+            install_hub(monkeypatch, hub)
+        manifest["model_id"] = model_id
+        bundle = bundles(version=version)
+        release = push(bundle, tmp_path, zenodo=None)
+        result = fetch(release, tmp_path)
+        owner, name = model_id.split("/")
+        assert result.path == tmp_path / "cache" / owner / f"{name}-{version}.zip"
+        originals[result.path] = bundle.path.read_bytes()
+        assert Share.load(result).manifest.model_id == model_id
+    assert set((tmp_path / "cache").rglob("*.zip")) == set(originals)
+    assert all(path.read_bytes() == data for path, data in originals.items())
+    assert not (tmp_path / "cache" / "blobs").exists()
+    assert not list((tmp_path / "cache").glob("*.lock"))
+
+
+def test_old_cache_remains_readable_offline(providers, bundles, tmp_path, monkeypatch):
+    from meganorm.sharing.huggingface import HuggingFaceTransport
+    from meganorm.sharing.zenodo import ZenodoTransport
+
+    release = push(bundles(), tmp_path)
+    result = fetch(release, tmp_path)
+    legacy = tmp_path / "cache" / "blobs" / result.bundle_sha256 / "model.zip"
+    legacy.parent.mkdir(parents=True)
+    result.path.rename(legacy)
+    old = result.model_copy(update={"path": legacy})
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Old cache reuse contacted a provider")
+
+    monkeypatch.setattr(HuggingFaceTransport, "__init__", forbidden)
+    monkeypatch.setattr(ZenodoTransport, "__init__", forbidden)
+    assert fetch(release, tmp_path, offline=True) == old
+    assert Share.load(old).manifest.version == release.version
+
+
+def test_existing_different_archive_is_never_replaced(providers, bundles, tmp_path):
+    release = push(bundles(), tmp_path)
+    target = tmp_path / "cache" / "publisher" / "example-1.0.0.zip"
+    target.parent.mkdir(parents=True)
+    other = bundles(description="Different valid content")
+    before = other.path.read_bytes()
+    target.write_bytes(before)
+    with pytest.raises(IntegrityError):
+        fetch(release, tmp_path)
+    assert target.read_bytes() == before
+    assert Share.validate(target).valid
+    assert not list((tmp_path / "cache" / "refs").glob("*.json"))
+
+
+def test_concurrent_sources_share_archive_lock_and_retry(
+    providers, bundles, tmp_path, monkeypatch
+):
+    from meganorm.sharing import cache
+    from meganorm.sharing.errors import IncompletePublicationError
+
+    release = push(bundles(), tmp_path)
+    install = cache._promote
+    competing = []
+
+    def compete(*args):
+        with pytest.raises(IncompletePublicationError):
+            fetch(release.zenodo.version_doi, tmp_path)
+        competing.append(True)
+        return install(*args)
+
+    monkeypatch.setattr(cache, "_promote", compete)
+    first = fetch(release, tmp_path)
+    monkeypatch.setattr(cache, "_promote", install)
+    second = fetch(release.zenodo.version_doi, tmp_path)
+    assert competing == [True]
+    assert first.path == second.path
+    assert first.bundle_sha256 == second.bundle_sha256
+    assert fetch(release, tmp_path, offline=True) == first
+    assert fetch(release.zenodo.version_doi, tmp_path, offline=True) == second
+
+
+def test_archive_created_during_install_is_not_overwritten(
+    providers, bundles, tmp_path, monkeypatch
+):
+    from meganorm.sharing import cache
+
+    release = push(bundles(), tmp_path)
+    other = bundles(description="Concurrent valid content")
+    previous = other.path.read_bytes()
+    install = cache.os.link
+
+    def race(source, target):
+        target.write_bytes(previous)
+        return install(source, target)
+
+    monkeypatch.setattr(cache.os, "link", race)
+    with pytest.raises(IntegrityError) as caught:
+        fetch(release, tmp_path)
+    assert caught.value.__context__ is None
+    target = tmp_path / "cache" / "publisher" / "example-1.0.0.zip"
+    assert target.read_bytes() == previous
+    assert not list(target.parent.glob(".download-*"))
+    assert not list((tmp_path / "cache" / "refs").glob("*.json"))

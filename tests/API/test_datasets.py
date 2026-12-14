@@ -62,7 +62,7 @@ def test_legacy_dictionary_uses_first_named_id_column(tmp_path):
     dataset = Dataset.from_dict(
         "cohort", {"base_dir": str(tmp_path), "task": "rest", "ending": ".fif"}
     )
-    assert dataset.participant_id == "subject"
+    assert dataset.participant_id_column == "subject"
     assert dataset.demographics == tmp_path / "participants_bids.tsv"
 
 
@@ -151,3 +151,48 @@ def test_annotation_discovery_matches_the_complete_participant_id(tmp_path):
 
     assert manifest.loc["sub-1", "annotation_path"] is None
     assert manifest.loc["sub-10", "annotation_path"] == f"{annotation}*"
+
+
+@pytest.mark.parametrize("kind", ["dataset", "model"])
+def test_id_column_keyword_alias_and_conflicts(tmp_path, kind):
+    import warnings
+    from pcntoolkit import HBR
+    from meganorm.API import Dataset, NormativeModel
+
+    def make(**kwargs):
+        if kind == "dataset":
+            return make_dataset(tmp_path, **kwargs)
+        return NormativeModel(
+            estimator=HBR(), covariates=["age"], output_dir=tmp_path, **kwargs
+        )
+
+    assert make().participant_id_column == "participant_id"
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", DeprecationWarning)
+        current = make(participant_id_column="subject")
+    assert current.participant_id_column == "subject"
+    with pytest.warns(DeprecationWarning, match="participant_id_column"):
+        legacy = make(participant_id="subject")
+    assert legacy.participant_id_column == current.participant_id_column
+    for column in ("subject", "participant_id"):
+        with pytest.raises(TypeError, match="both"):
+            make(participant_id_column=column, participant_id=column)
+    for value in ("", " ID ", None, 2):
+        with pytest.raises(ValueError, match="participant_id_column"):
+            make(participant_id_column=value)
+
+
+def test_saved_dataset_column_settings_reopen_without_deprecation(tmp_path):
+    import warnings
+    from meganorm.API import Dataset
+    from meganorm.API._slurm_run import _settings
+
+    dataset = make_dataset(tmp_path, participant_id_column="subject")
+    stored = _settings(dataset)
+    assert stored["participant_id"] == "subject"
+    assert "participant_id_column" not in stored
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", DeprecationWarning)
+        reopened = Dataset._from_snapshot(stored)
+    assert reopened.participant_id_column == "subject"
+    assert _settings(reopened) == stored
