@@ -135,6 +135,7 @@ class SlurmExecutor(Executor):
         datasets: "Dataset | Sequence[Dataset]",
         *,
         coordinator_time: str | None = None,
+        overwrite: bool = False,
     ) -> "DetachedRun": ...
 
     @overload
@@ -153,7 +154,14 @@ class SlurmExecutor(Executor):
     def submit(self, *args, **kwargs):
         """Submit (pipeline, datasets) for extraction or (model, features) for HBR.
 
-        Extraction accepts coordinator_time. Fitting requires responses and
+        Extraction accepts coordinator_time and overwrite=False. With overwrite,
+        restart the complete extraction in its existing run directory using the
+        supplied datasets, including previously completed participants. Inputs
+        are validated first; active or unresolved jobs prevent replacement.
+        Only managed extraction outputs are replaced, never the parent project.
+        Without overwrite, an identical submission reconnects to its run and
+        changed settings require open_run().resubmit(datasets=...) or a new
+        output directory. Fitting requires responses and
         accepts batch_size, test_data, train_fraction and random_state.
         Both handles can be reopened using the original run output directory.
         """
@@ -171,9 +179,13 @@ class SlurmExecutor(Executor):
             "submit() expects a Pipeline or NormativeModel as its first argument."
         )
 
-    def _submit_pipeline(self, pipeline, datasets, *, coordinator_time=None):
+    def _submit_pipeline(
+        self, pipeline, datasets, *, coordinator_time=None, overwrite=False
+    ):
         from ._slurm_run import run_slurm
 
+        if type(overwrite) is not bool:
+            raise ValueError("overwrite must be a boolean.")
         deadline = (
             self.time
             if coordinator_time is None
@@ -185,6 +197,7 @@ class SlurmExecutor(Executor):
             self,
             detached=True,
             coordinator_time=deadline,
+            overwrite=overwrite,
         )
 
     @staticmethod

@@ -176,6 +176,53 @@ def existing_handoff(pointer, requested):
     return None
 
 
+def submit_handoff(pipeline, executor, pointer, state, coordinator_time, *, overwrite):
+    """Serialize submissions with repairs and replace only an idle extraction."""
+    from ._slurm_run import _idle_source
+
+    observed = pointer.read_bytes() if pointer.exists() else None
+    pointer.parent.mkdir(parents=True, exist_ok=True)
+    with _gate(pointer.parent):
+        current = pointer.read_bytes() if pointer.exists() else None
+        if overwrite and current != observed:
+            raise CoordinationError(
+                "The run changed during overwrite. Reopen it before retrying."
+            )
+        previous = None if current is None else json.loads(current)
+        handle = None
+        if not overwrite:
+            existing = existing_handoff(pointer, state)
+            if existing is not None:
+                return existing
+        if previous is not None and not previous.get("submission_rejected"):
+            if not overwrite:
+                raise CoordinationError(
+                    "Use open_run().resubmit(datasets=...) to update this run, "
+                    "submit(..., overwrite=True) to restart it, or choose a new output directory."
+                )
+            if previous.get("version") != 1 or previous["root"] != str(
+                pipeline.output_dir
+            ):
+                raise CoordinationError("Unsupported or relocated SLURM run.")
+            if previous.get("detached"):
+                handle = DetachedRun.open(pipeline.output_dir).snapshot()
+                handle._identity()
+                handle.check_recovery()
+                previous = _read(handle.directory.parent / "current.json")
+        with output_lock(pipeline.output_dir, fresh=not overwrite):
+            if previous is not None and not previous.get("submission_rejected"):
+                directory = (
+                    handle.directory if handle else current_directory(pointer, previous)
+                )
+                _idle_source(
+                    executor,
+                    directory,
+                    previous,
+                    cancelled=handle.cancel_requested if handle else False,
+                )
+            return handoff(pipeline, executor, pointer, state, coordinator_time)
+
+
 def handoff(pipeline, executor, pointer, state, coordinator_time):
     state["in_place"] = True
     directory = current_directory(pointer, state)
@@ -402,10 +449,19 @@ class DetachedRun:
         handle = self.snapshot()
         return control_file(handle.location, handle.generation, name)
 
-    def resubmit(self, *, datasets=None):
-        """Repair eligible participants in this output directory under SLURM."""
+    def resubmit(self, *, datasets=None, overwrite=False):
+        """Repair this extraction, optionally forcing selected participants to rerun.
+
+        Pass updated Dataset objects to change saved settings. By default, reuse
+        validated successes and rerun changed or eligible failed participants.
+        With overwrite=True, rerun every participant in the supplied datasets,
+        or every saved dataset when datasets is omitted. Other cohorts retain
+        their results. Active or unresolved jobs prevent forced replacement.
+        """
         from ._slurm_run import prepare_revision
 
+        if type(overwrite) is not bool:
+            raise ValueError("overwrite must be a boolean.")
         # Serialize requests separately from the lock held by a running coordinator.
         store = self.output_dir / ".meganorm-slurm"
         observed = self.snapshot()
@@ -420,6 +476,11 @@ class DetachedRun:
             handle._identity()
             phase = handle._state()["state"]
             if was_active or observed != handle or phase not in terminal:
+                if overwrite:
+                    raise CoordinationError(
+                        "Cannot overwrite an active or changed run. Wait for completion "
+                        "or cancel it, then reopen before retrying."
+                    )
                 _check_active_request(pipeline, state, supplied)
                 return self
             handle.check_recovery()
@@ -427,7 +488,9 @@ class DetachedRun:
                 **{"dataset_wise": True, **state["resources"]}
             )
             with output_lock(self.output_dir):
-                repair = prepare_revision(pipeline, executor, handle, state, supplied)
+                repair = prepare_revision(
+                    pipeline, executor, handle, state, supplied, overwrite=overwrite
+                )
                 eligible = repair["revision"]["eligible"]
                 completed = handle._state().get("result_sha256")
                 aggregate = repair["cohorts"] != state["cohorts"] or (

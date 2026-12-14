@@ -901,6 +901,261 @@ def partial_reference_run(setup_run, tmp_path, monkeypatch):
     return run, cohorts[-1], requests, finish
 
 
+@pytest.fixture
+def completed_reference_run(partial_reference_run, setup_run):
+    run, _, requests, finish = partial_reference_run
+    finish(run.resubmit(), [("Aston1", "000"), ("Aston1", "001")])
+    state = json.loads((run.output_dir / ".meganorm-slurm/current.json").read_text())
+    cohorts = [Dataset(**c["dataset"]) for c in state["cohorts"]]
+    scheduler, _, pipe = setup_run
+    return run, cohorts, pipe, scheduler, requests, finish
+
+
+def test_submit_overwrite_restarts_with_supplied_datasets(completed_reference_run):
+    run, cohorts, pipe, scheduler, requests, finish = completed_reference_run
+    executor = SlurmExecutor(dataset_wise=True)
+    before = len(scheduler.jobs)
+    assert executor.submit(pipe, cohorts) == run
+    with pytest.warns(UserWarning, match="No eligible"):
+        run.resubmit()
+    assert len(scheduler.jobs) == before
+    keep = run.output_dir / "notes.txt"
+    keep.write_text("unrelated run file")
+    sibling = run.output_dir.parent / "model.txt"
+    sibling.write_text("another project result")
+    original = run.collect()
+    old_results = original.paths["data"].read_bytes()
+    cohorts[-1].line_freq = 60
+    pointer = run.output_dir / ".meganorm-slurm/current.json"
+    old_state = pointer.read_bytes()
+    with pytest.raises(executors.CoordinationError, match="overwrite=True"):
+        executor.submit(pipe, cohorts)
+    assert pointer.read_bytes() == old_state
+
+    # A full replacement may deliberately use a smaller cohort list and new Config.
+    replacement = Pipeline(
+        config=pipe.config.model_copy(update={"random_state": 13}),
+        output_dir=pipe.output_dir,
+    )
+    updated = executor.submit(replacement, cohorts[-1], overwrite=True)
+    assert pointer.read_bytes() != old_state
+    assert original.paths["data"].read_bytes() == old_results
+    result = finish(updated, [("Aston1", "000"), ("Aston1", "001")])
+    assert result.data.dataset.unique().tolist() == ["Aston1"]
+    assert result.manifest.line_freq.tolist() == [60, 60]
+    assert result.recipe.to_dict()["config"]["random_state"] == 13
+    assert keep.read_text() == "unrelated run file"
+    assert sibling.read_text() == "another project result"
+    assert len(scheduler.jobs) == before + 2
+    assert len(requests) == 3
+
+
+@pytest.mark.parametrize("all_datasets", [False, True])
+def test_resubmit_overwrite_recomputes_completed_selection(
+    completed_reference_run, monkeypatch, all_datasets
+):
+    from meganorm.API import pipeline
+
+    run, cohorts, _, scheduler, _, finish = completed_reference_run
+    before = run.collect()
+    preserved = before.processing.loc["HCP::000", "feature_path"]
+    original_stat = Path(preserved).stat()
+    original_worker = pipeline.process_participant
+
+    def changed_worker(info, **kwargs):
+        original_worker(info, **kwargs)
+        path = kwargs["temp_dir"] / f"{kwargs['participant_id']}.csv"
+        table = pd.read_csv(path, index_col=0, dtype=str)
+        table.index = [kwargs["participant_id"]]
+        table[FEATURE] = table[FEATURE].astype(float) + 10
+        table.to_csv(path)
+
+    monkeypatch.setattr(pipeline, "process_participant", changed_worker)
+    selected = cohorts if all_datasets else cohorts[-1:]
+    options = {} if all_datasets else {"datasets": selected}
+    updated = run.resubmit(overwrite=True, **options)
+    expected = [(c.name, subject) for c in selected for subject in ("000", "001")]
+    result = finish(updated, expected)
+    assert result.data.index.equals(before.data.index)
+    ids = result.data.dataset.isin(c.name for c in selected)
+    assert (
+        (result.data.loc[ids, FEATURE] - before.data.loc[ids, FEATURE])
+        .round(8)
+        .eq(10)
+        .all()
+    )
+    if not all_datasets:
+        pd.testing.assert_frame_equal(result.data.loc[~ids], before.data.loc[~ids])
+        assert Path(preserved).stat().st_mtime_ns == original_stat.st_mtime_ns
+    completed = len(scheduler.jobs)
+    with pytest.warns(UserWarning, match="No eligible"):
+        run.resubmit()
+    assert len(scheduler.jobs) == completed
+
+
+@pytest.mark.parametrize("operation", ["submit", "resubmit"])
+def test_overwrite_rejects_bad_inputs_without_replacing_results(
+    completed_reference_run, operation
+):
+    run, cohorts, pipe, _, requests, _ = completed_reference_run
+    before = run.collect()
+    pointer = run.output_dir / ".meganorm-slurm/current.json"
+    files = [pointer, *before.paths.values()]
+    contents = {p: p.read_bytes() for p in files}
+    table = pd.read_csv(
+        cohorts[-1].demographics, sep="\t", dtype={"participant_id": str}
+    )
+    table.iloc[:1].to_csv(cohorts[-1].demographics, sep="\t", index=False)
+    with pytest.raises(ValueError, match="Missing demographics"):
+        if operation == "submit":
+            SlurmExecutor().submit(pipe, cohorts, overwrite=True)
+        else:
+            run.resubmit(datasets=cohorts[-1], overwrite=True)
+    assert len(requests) == 2
+    assert all(p.read_bytes() == content for p, content in contents.items())
+
+
+@pytest.mark.parametrize("operation", ["submit", "resubmit"])
+def test_overwrite_rejects_active_coordinator(completed_reference_run, operation):
+    run, cohorts, pipe, _, requests, _ = completed_reference_run
+    run.resubmit(overwrite=True)
+    pointer = run.output_dir / ".meganorm-slurm/current.json"
+    state = pointer.read_bytes()
+    with pytest.raises(executors.CoordinationError, match="PENDING|active"):
+        if operation == "submit":
+            SlurmExecutor().submit(pipe, cohorts, overwrite=True)
+        else:
+            run.resubmit(overwrite=True)
+    assert len(requests) == 3 and pointer.read_bytes() == state
+
+
+@pytest.mark.parametrize("operation", ["submit", "resubmit"])
+@pytest.mark.parametrize("scheduler_state", ["RUNNING", "UNKNOWN"])
+def test_overwrite_rejects_unfinished_workers(
+    completed_reference_run, operation, scheduler_state
+):
+    run, cohorts, pipe, scheduler, requests, _ = completed_reference_run
+    job_id = str(len(scheduler.jobs))
+    path = scheduler.jobs[job_id][1].with_name("job.json")
+    job = json.loads(path.read_text())
+    job.update(state="SUBMITTED", validated=False)
+    path.write_text(json.dumps(job))
+    _, task, argv = scheduler.jobs[job_id]
+    scheduler.jobs[job_id] = (scheduler_state, task, argv)
+    pointer = run.output_dir / ".meganorm-slurm/current.json"
+    state = pointer.read_bytes()
+    before = run.collect().data.copy(deep=True)
+    with pytest.raises(executors.CoordinationError, match="still active"):
+        if operation == "submit":
+            SlurmExecutor().submit(pipe, cohorts, overwrite=True)
+        else:
+            run.resubmit(overwrite=True)
+    assert len(requests) == 2 and pointer.read_bytes() == state
+    pd.testing.assert_frame_equal(run.collect().data, before)
+
+
+@pytest.mark.parametrize("overwrite", [None, 1, "yes"])
+def test_overwrite_requires_boolean(completed_reference_run, overwrite):
+    run, cohorts, pipe, _, requests, _ = completed_reference_run
+    with pytest.raises(ValueError, match="overwrite must be a boolean"):
+        SlurmExecutor().submit(pipe, cohorts, overwrite=overwrite)
+    with pytest.raises(ValueError, match="overwrite must be a boolean"):
+        run.resubmit(overwrite=overwrite)
+    assert len(requests) == 2
+
+
+def test_overwrite_failure_does_not_reuse_stale_success(completed_reference_run):
+    run, cohorts, _, scheduler, _, finish = completed_reference_run
+    scheduler.states = ["OUT_OF_MEMORY", "COMPLETED"]
+    result = finish(
+        run.resubmit(datasets=cohorts[-1], overwrite=True),
+        [("Aston1", "000"), ("Aston1", "001")],
+    )
+    assert "Aston1::000" not in result.data.index
+    assert result.processing.loc["Aston1::000", "status"] == "failed"
+    recovered = finish(run.resubmit(), [("Aston1", "000")])
+    assert len(recovered.data) == 6
+
+
+@pytest.mark.parametrize("operation", ["submit", "resubmit"])
+def test_overwrite_submission_rejection_preserves_previous_run(
+    completed_reference_run, monkeypatch, operation
+):
+    run, cohorts, pipe, _, _, finish = completed_reference_run
+    before = run.collect()
+    pointer = run.output_dir / ".meganorm-slurm/current.json"
+    saved = {p: p.read_bytes() for p in [pointer, *before.paths.values()]}
+    command = executors._command
+
+    def rejected(argv, **kwargs):
+        if "meganorm.API._detached" in kwargs.get("input", ""):
+            return SimpleNamespace(
+                returncode=1,
+                stdout="",
+                stderr="sbatch: error: Batch job submission failed: invalid account",
+            )
+        return command(argv, **kwargs)
+
+    monkeypatch.setattr(executors, "_command", rejected)
+    with pytest.raises(ValueError, match="Coordinator submission rejected"):
+        if operation == "submit":
+            SlurmExecutor(dataset_wise=True).submit(pipe, cohorts, overwrite=True)
+        else:
+            run.resubmit(datasets=cohorts[-1], overwrite=True)
+    assert all(p.read_bytes() == content for p, content in saved.items())
+    pd.testing.assert_frame_equal(run.collect().data, before.data)
+    monkeypatch.setattr(executors, "_command", command)
+    if operation == "submit":
+        updated = SlurmExecutor(dataset_wise=True).submit(pipe, cohorts, overwrite=True)
+        selected = cohorts
+    else:
+        updated = run.resubmit(datasets=cohorts[-1], overwrite=True)
+        selected = cohorts[-1:]
+    assert (
+        len(
+            finish(
+                updated, [(c.name, p) for c in selected for p in ("000", "001")]
+            ).data
+        )
+        == 6
+    )
+
+
+@pytest.mark.parametrize("operation", ["submit", "resubmit"])
+def test_concurrent_overwrites_accept_only_one_request(
+    completed_reference_run, monkeypatch, operation
+):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    run, cohorts, pipe, _, requests, _ = completed_reference_run
+    received, release = Event(), Event()
+    command = executors._command
+
+    def slow_ack(argv, **kwargs):
+        result = command(argv, **kwargs)
+        if "meganorm.API._detached" in kwargs.get("input", ""):
+            received.set()
+            assert release.wait(10)
+        return result
+
+    def submit():
+        if operation == "submit":
+            return SlurmExecutor().submit(pipe, cohorts, overwrite=True)
+        return run.resubmit(overwrite=True)
+
+    monkeypatch.setattr(executors, "_command", slow_ack)
+    with ThreadPoolExecutor(2) as pool:
+        first = pool.submit(submit)
+        assert received.wait(10)
+        second = pool.submit(submit)
+        release.set()
+        first.result(timeout=10)
+        with pytest.raises(executors.CoordinationError, match="changed|active|PENDING"):
+            second.result(timeout=10)
+    assert len(requests) == 3
+
+
 def test_selective_block_revision(partial_reference_run):
     run, aston, requests, finish = partial_reference_run
     expected = [("Aston1", "000"), ("Aston1", "001")]

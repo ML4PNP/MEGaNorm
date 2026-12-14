@@ -130,6 +130,59 @@ Combined ERP runs also retain QC, schema, dataset settings and optional report
 paths. Child runs live inside the managed ``Features/cohorts`` directory; an
 unrelated ``datasets`` directory is never a cleanup target.
 
+Correct or replace a SLURM extraction
+-------------------------------------
+
+Reopening a run restores its saved Dataset settings. Editing a Dataset variable
+in a notebook does not update that checkpoint. Supply the corrected Dataset
+with the same name when resubmitting:
+
+.. code-block:: python
+
+   run = SlurmExecutor.open_run(pipeline.output_dir)
+   local_dataset.line_freq = 50
+   run.resubmit(datasets=[local_dataset])
+   features = run.collect()
+
+Changed recordings or processing settings invalidate the affected extractions,
+including previously completed participants. Unchanged validated results are
+reused. A plain ``run.resubmit()`` retries eligible failures using the saved
+settings; it does not force successful participants to run again.
+
+To force recomputation with unchanged settings, use ``overwrite=True``:
+
+.. code-block:: python
+
+   # Recompute every participant in this dataset; retain the other cohorts.
+   run.resubmit(datasets=[local_dataset], overwrite=True)
+   features = run.collect()
+
+   # Alternatively, recompute every saved dataset.
+   run.resubmit(overwrite=True)
+
+To restart the entire extraction with a complete dataset list and the Pipeline
+configuration supplied now, submit into the same run directory:
+
+.. code-block:: python
+
+   run = executor.submit(pipeline, datasets, overwrite=True)
+   features = run.collect()
+
+This full restart does not retain omitted cohorts in the combined result. Both
+entry points default to ``overwrite=False``. Repeating an identical ``submit``
+without overwrite reconnects to the existing run; changed settings require
+explicit resubmission, overwrite, or a new output directory.
+
+Overwrite validates inputs and the fitted-model contract before acceptance.
+Active or unresolved coordinator/participant jobs block replacement, including
+concurrent overwrite requests. Wait for completion or cancel and confirm the
+jobs have stopped before retrying. Overwrite affects managed extraction outputs
+in that run directory, never the parent project directory, raw recordings or
+sibling model runs. Prior outputs remain until the replacement coordinator or
+worker starts; overwrite is not a backup. A failed replacement participant is
+reported as failed and cannot reuse its stale measurements. Recover eligible
+failures with a plain ``run.resubmit()``.
+
 Replay a captured recipe
 ------------------------
 

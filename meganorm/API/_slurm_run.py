@@ -175,6 +175,7 @@ def run_slurm(
     detached=False,
     coordinator=None,
     coordinator_time=None,
+    overwrite=False,
 ):
     """Run inside the output lock. Only the coordinator writes run state."""
     root = pipeline.output_dir
@@ -254,26 +255,16 @@ def run_slurm(
             resources=asdict(executor),
         )
     if detached:
-        from ._detached import existing_handoff
+        from ._detached import submit_handoff
 
         state["coordinator_options"] = dict(
             time=coordinator_time, on_error=pipeline.on_error
         )
-        existing = existing_handoff(pointer, state)
-        if existing is not None:
-            return existing
-        if pointer.exists() and not json.loads(pointer.read_text()).get(
-            "submission_rejected"
-        ):
-            raise CoordinationError(
-                "Use open_run().resubmit() to update this run or choose a new output directory."
-            )
+        return submit_handoff(
+            pipeline, executor, pointer, state, coordinator_time, overwrite=overwrite
+        )
     guard = nullcontext() if restoring else output_lock(root, fresh=True)
     with guard:
-        if detached:
-            from ._detached import handoff
-
-            return handoff(pipeline, executor, pointer, state, coordinator_time)
         result = _dispatch(
             pipeline, executor, datasets, manifests, pointer, state, recovering
         )
@@ -411,7 +402,31 @@ def _revision_manifests(datasets, previous, updates):
     return manifests
 
 
-def prepare_revision(pipeline, executor, handle, state, supplied):
+def _idle_source(executor, directory, state, *, cancelled=False):
+    """Reconcile all recorded workers before replacing any extraction results."""
+    source = _SlurmRun(
+        executor,
+        directory,
+        True,
+        generation=state["run"] if state.get("in_place") else None,
+    )
+    source.restore_revision(state)
+    source.original_jobs.update(source.inherited)
+    source.eligible = None
+    source.resume_unsubmitted = state.get("resume_unsubmitted", False) and not cancelled
+    source.deferred = (
+        set() if cancelled else {tuple(k) for k in state.get("deferred", [])}
+    )
+    source.reconcile_intents()
+    source.poll()
+    if source.active:
+        raise CoordinationError(
+            "Source participant jobs are still active. Wait for them to finish before resubmitting."
+        )
+    return source
+
+
+def prepare_revision(pipeline, executor, handle, state, supplied, *, overwrite=False):
     """Preflight a combined cohort manifest and freeze participant retry decisions."""
     if state.get("fatal"):
         raise CoordinationError(state["fatal"])
@@ -436,30 +451,9 @@ def prepare_revision(pipeline, executor, handle, state, supplied):
     cohorts, recipe = _capture(pipeline, list(datasets.values()), manifests)
     if not updates and recipe != state["recipe"]:
         raise ValueError("Scientific recipe changed since submission.")
-    source = _SlurmRun(
-        executor,
-        handle.directory,
-        True,
-        generation=state["run"] if state.get("in_place") else None,
+    source = _idle_source(
+        executor, handle.directory, state, cancelled=handle.cancel_requested
     )
-    source.restore_revision(state)
-    # A new request may explicitly retry failures inherited from an earlier revision.
-    source.original_jobs.update(source.inherited)
-    source.eligible = None
-    source.resume_unsubmitted = (
-        state.get("resume_unsubmitted", False) and not handle.cancel_requested
-    )
-    source.deferred = (
-        set()
-        if handle.cancel_requested
-        else {tuple(k) for k in state.get("deferred", [])}
-    )
-    source.reconcile_intents()
-    source.poll()
-    if source.active:
-        raise CoordinationError(
-            "Source participant jobs are still active. Wait for them to finish before resubmitting."
-        )
     eligible, inherited, retries, unattempted = [], [], [], []
     for cohort in cohorts:
         name = cohort["dataset"]["name"]
@@ -484,10 +478,10 @@ def prepare_revision(pipeline, executor, handle, state, supplied):
             if old and old["dataset"]["options"] != cohort["dataset"]["options"]:
                 changed = True
             if (supplied is None or name in updates) and (
-                changed or source.needs_submission(key)
+                overwrite or changed or source.needs_submission(key)
             ):
                 eligible.append(key)
-                if not changed:
+                if not changed and not overwrite:
                     retries.append(key)
             elif key in source.jobs:
                 job = source.jobs[key]
