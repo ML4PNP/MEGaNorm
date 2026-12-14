@@ -6,7 +6,7 @@ from collections.abc import Mapping
 import pandas as pd
 from meganorm.utils.IO import _participant_directories, merge_datasets_with_glob
 from meganorm.utils.erp import ERPEventSpec, ERPMontageSettings
-from ._metadata import DEFAULT_ID_COLUMN, resolve_id_column
+from ._datasets import DEFAULT_ID_COLUMN, resolve_id_column
 
 _PATH_OPTIONS = {
     "empty_room_path",

@@ -8,29 +8,23 @@ any optional Zenodo archive before supplying its reference.
 
 from __future__ import annotations
 
-from contextlib import contextmanager
-from dataclasses import dataclass
-import json
 import base64
-from pathlib import Path
+import json
 import subprocess
 import sys
-from types import SimpleNamespace
-from urllib.parse import urlsplit
-from urllib.request import build_opener, HTTPRedirectHandler, Request
+from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from typing import Annotated, Literal
+from urllib.parse import urlsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from pydantic import BaseModel, Field, TypeAdapter, ValidationError, model_validator
 
-from .bundle import (
-    DEFAULT_LIMITS,
-    BundleLimits,
-    copy_stream,
-    read_json,
-    sanitized,
-    staged,
-)
+from ._storage import copy_stream, read_json, sanitized
+from .bundle import DEFAULT_LIMITS, BundleLimits, staged
 from .errors import (
     AuthorizationError,
     IncompletePublicationError,
@@ -42,12 +36,12 @@ from .errors import (
 )
 from .schema import (
     SCHEMA_VERSION,
+    SHA256,
     GitCommit,
     ModelBundle,
     ModelId,
     PublishedRelease,
     ReleaseVersion,
-    SHA256,
     ZenodoReference,
     _StrictModel,
 )

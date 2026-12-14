@@ -8,7 +8,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 from meganorm.API import Share
-from meganorm.API._pcntoolkit import prepare_data, extract_test_outputs
+from meganorm.API._modeling import prepare_data, extract_test_outputs
 
 
 def test_native_original_and_loaded_parity_without_refitting(

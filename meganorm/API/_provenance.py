@@ -617,7 +617,7 @@ class _PipelineContract:
             )
 
     def preflight(self, snapshot, datasets, manifest):
-        from ._metadata import attach_metadata, normalize_ids
+        from ._datasets import attach_metadata, normalize_ids
 
         require_compatible_recipes(self.recipe, snapshot.recipe, features=False)
         derived = set(self.recipe.to_dict()["feature_names"])
@@ -649,7 +649,7 @@ class _PipelineContract:
         )
 
     def validate_result(self, result):
-        from ._metadata import normalize_ids
+        from ._datasets import normalize_ids
 
         require_compatible_recipes(self.recipe, result.recipe)
         self._check_units(result._provenance.units_for(self.covariates))

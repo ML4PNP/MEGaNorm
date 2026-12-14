@@ -13,10 +13,13 @@ import pandas as pd
 import pytest
 
 from meganorm.API import Dataset, Executor, Pipeline
-from meganorm.API._worker import read_attempt, publish_attempt, prepare_task
+from meganorm.API._executors.worker import read_attempt, publish_attempt, prepare_task
 
 
 class ProcessExecutor(Executor):
+    def __init__(self, module="meganorm.API._executors.worker"):
+        self.module = module
+
     @contextmanager
     def execute(self, records, *, worker, config_path, temp_dir):
         run_dir = temp_dir.parent / "runs" / uuid4().hex
@@ -24,7 +27,7 @@ class ProcessExecutor(Executor):
         def result_for(info):
             path = prepare_task(run_dir, info, config_path=config_path)
             completed = subprocess.run(
-                [sys.executable, "-m", "meganorm.API._worker", str(path)],
+                [sys.executable, "-m", self.module, str(path)],
                 capture_output=True,
                 text=True,
             )
@@ -38,7 +41,10 @@ class ProcessExecutor(Executor):
         yield result_for
 
 
-def test_serial_and_process_produce_same_features(api_cohort, tmp_path):
+@pytest.mark.parametrize(
+    "module", ["meganorm.API._executors.worker", "meganorm.API._worker"]
+)
+def test_serial_and_process_produce_same_features(api_cohort, tmp_path, module):
     source, config = api_cohort
     root = tmp_path / "input with spaces"
     folder = root / "001"
@@ -51,7 +57,7 @@ def test_serial_and_process_produce_same_features(api_cohort, tmp_path):
     serial = Pipeline(config=config, output_dir=tmp_path / "serial").run(ds)
     target = tmp_path / "process run"
     result = Pipeline(config=config, output_dir=target).run(
-        ds, executor=ProcessExecutor()
+        ds, executor=ProcessExecutor(module)
     )
     assert result.feature_names == serial.feature_names
     assert result.data.index.tolist() == ["001"]
@@ -109,8 +115,8 @@ def test_worker_failure_is_recorded(tmp_path, policy):
 
 def test_changed_configuration_is_a_failed_attempt(tmp_path):
     from meganorm.API import Config
-    from meganorm.API._processing import WorkerFailure
-    from meganorm.API._worker import execute_task
+    from meganorm.API._pipeline import WorkerFailure
+    from meganorm.API._executors.worker import execute_task
 
     config_path = tmp_path / "prepared config.json"
     Config(apply_source_localization=False).save(str(config_path))

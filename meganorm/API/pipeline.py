@@ -11,12 +11,19 @@ from typing import Literal
 import pandas as pd
 from meganorm.utils.IO import Config, select_session_path
 from meganorm.utils.parallel import collect_results
-from .executors import Executor, _SerialExecutor
+from ._executors.scheduler import Executor
+from .executors import _SerialExecutor
 from .datasets import Dataset, _path
-from ._metadata import attach_metadata
-from ._processing import WorkerFailure, process_participant, process_erp_participant
+from ._datasets import attach_metadata
+from ._pipeline import (
+    _NoUsableParticipants,
+    _FeatureSchemaError,
+    WorkerFailure,
+    process_participant,
+    process_erp_participant,
+)
 from .results import FeatureDataset
-from ._reporting import serialize_manifest, processing_row, build_run_report
+from ._pipeline import serialize_manifest, processing_row, build_run_report
 from ._provenance import (
     capture_provenance,
     finish_provenance,
@@ -33,14 +40,6 @@ def _extract_participant(info, *, participant_id, config_path, temp_dir):
     process_participant(
         info, participant_id=participant_id, config_path=config_path, temp_dir=temp_dir
     )
-
-
-class _NoUsableParticipants(RuntimeError):
-    """Recording failures left no usable rows in a cohort."""
-
-
-class _FeatureSchemaError(ValueError):
-    """A scientific feature contract changed; continue cannot make it valid."""
 
 
 _METADATA = {"subject", "scanner", "if_eroom", "number_of_epochs"}
@@ -218,7 +217,7 @@ class Pipeline:
         return counts
 
     def _prepare_outputs(self, datasets, manifest, executor):
-        from .executors import _SlurmRun
+        from ._executors.scheduler import _SlurmRun
 
         if isinstance(executor, _SlurmRun) and executor.recovering:
             return
@@ -237,14 +236,14 @@ class Pipeline:
                 (self.output_dir / filename).unlink(missing_ok=True)
         if isinstance(executor, _SlurmRun):
             if executor.initial_state is not None:
-                from ._worker import _write_json
+                from ._executors.checkpoint import _write_json
 
                 executor.directory.mkdir(parents=True, exist_ok=True)
                 _write_json(
                     executor.directory.parent / "current.json", executor.initial_state
                 )
                 if executor.initial_state.get("detached"):
-                    from ._slurm_layout import control_file
+                    from ._executors.checkpoint import control_file
 
                     control_file(
                         executor.directory, executor.generation, "prepared"
@@ -331,7 +330,7 @@ class Pipeline:
                     "ERP currently supports only default serial execution."
                 )
         datasets = self._prepare_run(dataset)
-        from ._slurm_run import run_slurm
+        from ._executors.extraction import run_slurm
         from .executors import SlurmExecutor
 
         if isinstance(executor, SlurmExecutor):
@@ -355,7 +354,8 @@ class Pipeline:
 
     def rerun(self, *, executor=None) -> FeatureDataset:
         """Recover a recorded SLURM run, giving failed participants one new attempt."""
-        from ._slurm_run import output_lock, run_slurm
+        from ._executors.checkpoint import output_lock
+        from ._executors.extraction import run_slurm
 
         self.config = self.config._validated_copy()
         self.config._pipeline_contract = self._contract
@@ -366,7 +366,7 @@ class Pipeline:
 
     def _run_datasets(self, datasets, executor, manifests=None):
         if len(datasets) > 1:
-            from ._cohorts import run_cohorts
+            from ._pipeline import run_cohorts
 
             try:
                 result = run_cohorts(
@@ -489,7 +489,7 @@ class Pipeline:
             return result
         counts = self._preflight(datasets, manifest)
         snapshot = self._snapshot(datasets, manifest)
-        from ._slurm_run import extraction_lock
+        from ._executors.extraction import extraction_lock
 
         with extraction_lock(self.output_dir, executor):
             return self._extract_rest(datasets, manifest, executor, counts, snapshot)
@@ -508,7 +508,8 @@ class Pipeline:
         rows = []
         successful = {}
         feature_names = None
-        from .executors import CoordinationError, _SlurmRun, Unattempted
+        from ._executors.checkpoint import CoordinationError
+        from ._executors.scheduler import _SlurmRun, Unattempted
 
         processing_columns = [
             "dataset",
@@ -582,7 +583,7 @@ class Pipeline:
                             )
                         attempt = result_for(info)
                         if attempt is not None:
-                            from ._worker import read_attempt, publish_attempt
+                            from ._executors.worker import read_attempt, publish_attempt
 
                             path = read_attempt(attempt, info)
                         header = pd.read_csv(path, nrows=0)
@@ -652,7 +653,7 @@ class Pipeline:
                             if backend.generation:
                                 registry = backend.publication_registry(info)
                                 if registry.exists():
-                                    from ._worker import registered_products
+                                    from ._executors.worker import registered_products
 
                                     for product in registered_products(
                                         registry,

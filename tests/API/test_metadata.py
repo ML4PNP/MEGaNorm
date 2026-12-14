@@ -18,7 +18,7 @@ def dataset(tmp_path, text):
 
 @pytest.mark.unit
 def test_named_ids_and_metadata_are_joined_without_silent_losses(tmp_path):
-    from meganorm.API._metadata import attach_metadata
+    from meganorm.API._datasets import attach_metadata
 
     ds = dataset(
         tmp_path,
@@ -53,7 +53,7 @@ def test_named_ids_and_metadata_are_joined_without_silent_losses(tmp_path):
     ],
 )
 def test_invalid_demographics_are_rejected(tmp_path, text, match):
-    from meganorm.API._metadata import attach_metadata
+    from meganorm.API._datasets import attach_metadata
 
     ds = dataset(tmp_path, text)
     with pytest.raises(ValueError, match=match):
@@ -66,7 +66,7 @@ def test_invalid_demographics_are_rejected(tmp_path, text, match):
 
 @pytest.mark.unit
 def test_existing_missing_site_is_not_filled_and_overlaps_are_rejected(tmp_path):
-    from meganorm.API._metadata import attach_metadata
+    from meganorm.API._datasets import attach_metadata
 
     ds = dataset(tmp_path, "ID\tage\tsite\n001\t20\t\n")
     manifest = pd.DataFrame({"dataset": ["siteA"], "participant_id": ["001"]})
@@ -80,7 +80,7 @@ def test_existing_missing_site_is_not_filled_and_overlaps_are_rejected(tmp_path)
 
 @pytest.mark.unit
 def test_numeric_string_id_collision_and_conflicting_index_fail():
-    from meganorm.API._metadata import normalize_ids
+    from meganorm.API._datasets import normalize_ids
 
     with pytest.raises(ValueError, match="duplicate"):
         normalize_ids(pd.DataFrame({"ID": [1, "1"]}), "ID")

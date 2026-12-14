@@ -84,6 +84,43 @@ When contributing Python code:
 
 ---
 
+## Internal module ownership
+
+Keep user-facing classes and their documentation in `meganorm/API`. Supporting
+code belongs to the corresponding private companion:
+
+| Public module | Implementation owner |
+| --- | --- |
+| `datasets.py` | `_datasets.py`: participant identities and demographic joins |
+| `pipeline.py` | `_pipeline.py`: participant processing, cohort aggregation and reports |
+| `modeling.py` | `_modeling.py`: data preparation and native model adaptation |
+| `executors.py` | `_executors/`: scheduler, checkpoint, extraction, modeling and worker modules |
+| `sharing.py` | `meganorm/sharing/`: bundles, transports and publication |
+
+`_provenance.py` owns scientific recipes and compatibility contracts shared by
+these workflows. `results.py` keeps its self-contained result containers.
+Create another helper module only when it has a distinct responsibility and
+multiple consumers; keep single-use helpers beside their caller.
+
+Within `_executors`, `checkpoint.py` owns filesystem state and serialization,
+`scheduler.py` owns SLURM communication and participant scheduling, and
+`worker.py` owns participant task execution. `extraction.py` and `modeling.py`
+compose those services for their respective workflows. Shared infrastructure
+must not import these workflow modules to obtain helpers. Constructor imports
+used to reconstruct public API objects are separate from this dependency rule.
+
+The small `_detached.py`, `_model_run.py`, `_worker.py` and `_slurm_layout.py`
+files are launch bridges for previously saved job scripts. New code uses
+`_executors` directly. Checkpoint loading resolves relocated internal types;
+do not duplicate their old implementations or change run formats during moves.
+
+Sharing's `_storage.py` owns bounded I/O, safe parser errors and publication
+state. It depends only on the sharing errors, not bundle construction or provider
+clients. Keep the separate `_hf_upload.py` process boundary and the independent
+Hugging Face and Zenodo transports.
+
+---
+
 ## Testing
 
 Install MEGaNorm with its development dependencies and run the full test suite

@@ -1,17 +1,200 @@
-"""Combine ordinary dataset runs without changing recording-level identities."""
+"""Participant processing, cohort aggregation and extraction reports."""
 
-from contextlib import nullcontext
 import json
 import logging
 import uuid
+from contextlib import nullcontext
+from pathlib import Path
 from urllib.parse import quote
 
 import pandas as pd
 
-from ._metadata import attach_metadata
+from meganorm.src.mainParallel import main
+
+from ._datasets import attach_metadata
 from ._provenance import finish_provenance
-from ._reporting import serialize_manifest
 from .results import FeatureDataset
+
+_FLAGS = {
+    "device": "device_type",
+    "line_freq": "line_freq",
+    "empty_room_record": "empty_room_recording_path",
+    "mri_surface": "surfaces_dir",
+    "event_record": "event_record",
+    "event_of_interest": "event_of_interest",
+    "pos_path": "pos_file",
+    "trans_path": "trans_file",
+    "annotation_path": "annotation_path",
+    "layout_path": "layout_path",
+    "demographic_path": "demographic_path",
+}
+
+
+def process_participant(info, *, participant_id, config_path, temp_dir):
+    """Run the legacy engine, retaining all optional scientific inputs."""
+    args = [
+        str(info["rest_record"]),
+        str(temp_dir),
+        str(participant_id),
+        str(config_path),
+    ]
+    for key, flag in _FLAGS.items():
+        value = info.get(key)
+        if value is not None and str(value) != "None":
+            args.extend([f"--{flag}", str(value)])
+        elif key == "line_freq":
+            args.extend(["--line_freq", "None"])
+    names = ["", "mne", "numexpr", "dipy"]
+    root = logging.getLogger()
+    handlers = list(root.handlers)
+    levels = {name: logging.getLogger(name).level for name in names}
+    try:
+        main(args)
+    finally:
+        for handler in list(root.handlers):
+            if handler not in handlers:
+                root.removeHandler(handler)
+                handler.close()
+        root.handlers[:] = handlers
+        for name, level in levels.items():
+            logging.getLogger(name).setLevel(level)
+
+
+def process_erp_participant(info, *, participant_id, config, output_root):
+    """Run the shared ERP worker using the preflight-selected recording.
+
+    Parameters
+    ----------
+    info : dict
+        Preflight metadata containing selected_recording and erp_events, with
+        optional erp_montage dictionary and line_freq in Hz.
+    participant_id : str
+        Exact participant identifier used for outputs and feature rows.
+    config : Config or mapping
+        Canonical ERP configuration with component definitions.
+    output_root : path-like
+        Run root beneath which participants/<participant_id> is created.
+
+    Returns
+    -------
+    result : ERPResult
+        Extracted measurements, QC, retained epochs and condition averages.
+
+    Raises
+    ------
+    FileExistsError
+        If the participant output directory already exists.
+    ValueError
+        If metadata, event settings or scientific inputs fail validation.
+
+    Notes
+    -----
+    The worker publishes participant artifacts and a completion record. This
+    adapter preserves the selected recording and does not rediscover inputs.
+    """
+    from meganorm.src.erp import process_erp_recording
+
+    return process_erp_recording(
+        info["selected_recording"],
+        participant_id,
+        config=config,
+        event_spec=info["erp_events"],
+        montage_settings=(
+            info.get("erp_montage")
+            if isinstance(info.get("erp_montage"), dict)
+            else None
+        ),
+        output_root=output_root,
+        line_freq=info.get("line_freq"),
+    )
+
+
+class WorkerFailure(RuntimeError):
+    """A participant attempt recorded a processing error."""
+
+    def __init__(self, result, log_path):
+        self.error_type = result["error_type"]
+        self.log_path = log_path
+        super().__init__(result["error_message"])
+
+
+def serialize_manifest(manifest, *, structured=False):
+    """Return CSV-ready values without changing the discovered manifest.
+
+    REST retains its tuple-of-strings convention. ERP serializes nested
+    containers as JSON, preserving scalar types inside those containers.
+    """
+    serial = manifest.copy()
+
+    def encode(value):
+        if structured and isinstance(value, (tuple, dict, list)):
+            return json.dumps(value, default=str)
+        if not structured and isinstance(value, tuple):
+            return json.dumps([str(p) for p in value])
+        return str(value) if isinstance(value, Path) else value
+
+    for column in serial:
+        serial[column] = serial[column].map(encode)
+    return serial
+
+
+def processing_row(info, *, feature_path, log_path, qc_path=None):
+    """Start an attempted participant as interrupted until its outcome is known."""
+    row = dict(
+        participant_id=info["participant_id"],
+        dataset=info["dataset"],
+        status="interrupted",
+        error_type=None,
+        error_message=None,
+        feature_path=str(feature_path),
+    )
+    if qc_path is not None:
+        row["qc_path"] = str(qc_path)
+    row["log_path"] = str(log_path)
+    return row
+
+
+def build_run_report(
+    rows,
+    *,
+    columns,
+    counts,
+    discovered,
+    demo_names,
+    succeeded,
+    analysis_type="rest",
+    collected=0,
+):
+    """Build ordered processing tables and workflow-specific summary fields.
+
+    The caller supplies its success count: REST counts accepted feature files,
+    while ERP distinguishes complete, partial and collected participants.
+    No files are written here; direct and atomic publication remain distinct.
+    """
+    table = pd.DataFrame(rows, columns=columns).set_index("participant_id")
+    summary = dict(counts)
+    is_erp = analysis_type == "erp"
+    if is_erp:
+        summary["analysis_type"] = "erp"
+    summary.update(
+        discovered=discovered,
+        attempted=sum(row["status"] != "not_started" for row in rows),
+        succeeded=succeeded,
+    )
+    if is_erp:
+        summary["partial"] = sum(r["status"] == "partial" for r in rows)
+    summary.update(
+        failed=sum(r["status"] == "failed" for r in rows),
+        interrupted=sum(r["status"] == "interrupted" for r in rows),
+    )
+    if is_erp:
+        summary["collected"] = collected
+    matched_statuses = {"success", "partial"} if is_erp else {"success"}
+    summary["matched_demographics"] = sum(
+        r["status"] in matched_statuses and r["dataset"] in demo_names for r in rows
+    )
+    return table, summary
+
 
 _LOG = logging.getLogger(__name__)
 
@@ -22,7 +205,7 @@ def _qualified(dataset, subject):
 
 def run_cohorts(pipeline, datasets, *, executor=None, captured=None):
     """Keep worker IDs local and qualify the combined modeling/report indices."""
-    from ._slurm_run import extraction_lock
+    from ._executors.extraction import extraction_lock
 
     is_erp = pipeline.config.analysis_type == "erp"
     root = (
@@ -61,8 +244,8 @@ def run_cohorts(pipeline, datasets, *, executor=None, captured=None):
 
 
 def _collect_cohorts(pipeline, datasets, manifests, snapshot, root, executor, is_erp):
-    from .pipeline import Pipeline, _NoUsableParticipants, _FeatureSchemaError
-    from ._slurm_run import queue_cohorts
+    from ._executors.extraction import queue_cohorts
+    from .pipeline import Pipeline
 
     config = snapshot.config
     config._pipeline_contract = pipeline._contract
@@ -285,3 +468,11 @@ def _collect_cohorts(pipeline, datasets, manifests, snapshot, root, executor, is
         paths,
         finish_provenance(snapshot, data, feature_names),
     )
+
+
+class _NoUsableParticipants(RuntimeError):
+    """Recording failures left no usable rows in a cohort."""
+
+
+class _FeatureSchemaError(ValueError):
+    """A scientific feature contract changed; continue cannot make it valid."""

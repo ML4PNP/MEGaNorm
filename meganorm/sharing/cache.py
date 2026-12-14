@@ -1,24 +1,24 @@
 """Exact-reference downloads, verified atomic cache entries and offline reuse."""
 
 import os
-from pathlib import Path
 import re
+from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Annotated
 
 from pydantic import Field, model_validator
 
-from ._storage import key, locked, private_root, read_state, write_state
-from .bundle import DEFAULT_LIMITS, staged, sanitized
-from .errors import IntegrityError, TransportError, IncompletePublicationError
+from ._storage import key, locked, private_root, read_state, sanitized, write_state
+from .bundle import DEFAULT_LIMITS, staged
+from .errors import IncompletePublicationError, IntegrityError, TransportError
 from .huggingface import HuggingFaceTransport, PayloadReceipt, _parse
 from .schema import (
+    SHA256,
     FetchedModel,
     HuggingFaceReference,
     ModelId,
     PublishedRelease,
     ReleaseVersion,
-    SHA256,
     SourceReference,
     ZenodoReference,
     _StrictModel,

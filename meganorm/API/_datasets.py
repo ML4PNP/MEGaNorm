@@ -1,7 +1,8 @@
 """Explicit participant identities and one-to-one demographic joins."""
 
-import pandas as pd
 import warnings
+
+import pandas as pd
 
 
 class _DefaultColumn(str):

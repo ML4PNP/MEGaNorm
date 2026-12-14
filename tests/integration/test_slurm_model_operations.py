@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 
 import cloudpickle
 import numpy as np
@@ -15,8 +15,8 @@ import pandas as pd
 import pytest
 
 from meganorm.API import Share, SlurmExecutor
-from meganorm.API import _model_run, executors
-from meganorm.API.executors import CoordinationError
+from meganorm.API._executors import modeling as _model_run, scheduler as executors
+from meganorm.API._executors.checkpoint import CoordinationError
 from meganorm.sharing.pcn_adapter import fitted_state_digest
 from support.adaptation import local_features, export_child, assert_roundtrip
 
@@ -71,6 +71,7 @@ def test_detached_operations_reopen_recover_collect_and_share(
     scheduler,
     tmp_path,
     operation,
+    monkeypatch,
 ):
     original, bundle, evaluation = shared_fit
     parent = Share.load(bundle)
@@ -102,6 +103,25 @@ def test_detached_operations_reopen_recover_collect_and_share(
         assert first.X.identical(second.X)
         assert first.batch_effects.identical(second.batch_effects)
         assert first.sizes["observations"] == 64
+    # Resume a saved script from before the internal module reorganization.
+    script = scheduler.scripts["1"]
+    script.write_text(
+        script.read_text().replace(
+            "meganorm.API._executors.modeling", "meganorm.API._model_run"
+        )
+    )
+    if operation == "transfer":
+        # A previous release recorded this dataclass under its original module.
+        checkpoint = run.directory / "plan.pkl"
+        snapshot = cloudpickle.loads(checkpoint.read_bytes())
+        plan_type = type(snapshot[1].adaptation)
+        legacy = ModuleType("meganorm.API._adaptation")
+        legacy._AdaptationPlan = plan_type
+        with monkeypatch.context() as patch:
+            patch.setitem(sys.modules, legacy.__name__, legacy)
+            patch.setattr(plan_type, "__module__", legacy.__name__)
+            checkpoint.write_bytes(cloudpickle.dumps(snapshot))
+        assert legacy.__name__.encode() in checkpoint.read_bytes()
     scheduler.execute("1")
     scheduler.states["2"] = "OUT_OF_MEMORY"
     run = SlurmExecutor.open_run(root)

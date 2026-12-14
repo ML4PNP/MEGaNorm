@@ -9,16 +9,16 @@ This transport never certifies completion of a two-provider publication.
 
 from __future__ import annotations
 
-from contextlib import contextmanager
-from datetime import date
-from functools import wraps
 import hashlib
-from http.client import HTTPException
 import io
 import json
 import os
-from pathlib import Path
 import re
+from contextlib import contextmanager
+from datetime import date
+from functools import wraps
+from http.client import HTTPException
+from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Annotated
 from urllib.error import HTTPError
@@ -27,7 +27,8 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from pydantic import Field, TypeAdapter, ValidationError
 
-from .bundle import DEFAULT_LIMITS, copy_stream, pairs, staged
+from ._storage import copy_stream, pairs
+from .bundle import DEFAULT_LIMITS, staged
 from .errors import (
     AuthorizationError,
     IncompletePublicationError,
@@ -40,12 +41,12 @@ from .errors import (
 )
 from .schema import (
     SCHEMA_VERSION,
-    ModelBundle,
+    SHA256,
     HuggingFaceReference,
+    ModelBundle,
     ModelId,
     PublicationMetadata,
     ReleaseVersion,
-    SHA256,
     ZenodoReference,
     _StrictModel,
 )

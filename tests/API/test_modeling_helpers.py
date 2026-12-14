@@ -1,3 +1,5 @@
+"""Internal helpers for the scientific API."""
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -6,7 +8,7 @@ from pcntoolkit import BLR, NormData, NormativeModel
 
 @pytest.mark.integration
 def test_real_outputs_keep_ids_response_order_and_original_scale(tmp_path):
-    from meganorm.API._pcntoolkit import extract_test_outputs
+    from meganorm.API._modeling import extract_test_outputs
 
     rng = np.random.default_rng(42)
     age = np.linspace(20, 70, 40)
@@ -59,7 +61,7 @@ def test_real_outputs_keep_ids_response_order_and_original_scale(tmp_path):
 
 @pytest.mark.unit
 def test_unknown_results_schema_fails_clearly():
-    from meganorm.API._pcntoolkit import extract_test_outputs
+    from meganorm.API._modeling import extract_test_outputs
 
     with pytest.raises(RuntimeError, match="PCNtoolkit"):
         extract_test_outputs(object(), object(), ("roi",), evaluate=True)
@@ -67,7 +69,7 @@ def test_unknown_results_schema_fails_clearly():
 
 @pytest.mark.integration
 def test_preparation_supports_released_pcntoolkit_without_outlier_extensions():
-    from meganorm.API._pcntoolkit import prepare_data
+    from meganorm.API._modeling import prepare_data
 
     frame = pd.DataFrame(
         {

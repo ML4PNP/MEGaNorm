@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import copy
 import hashlib
-import json
 import os
 import stat
 import struct
@@ -19,10 +18,10 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
+from ._storage import copy_stream, invalid, read_json, sanitized
 from .compatibility import validate_compatibility
 from .errors import (
     CompatibilityError,
-    IntegrityError,
     IssueCode,
     PrivacyError,
     SharingError,
@@ -59,70 +58,6 @@ class BundleLimits:
 
 
 DEFAULT_LIMITS = BundleLimits()
-
-
-def invalid():
-    raise IntegrityError("Bundle inventory, bytes, or resource limits are invalid.")
-
-
-@contextmanager
-def sanitized():
-    """Do not expose input-bearing parser/backend exceptions or chained context."""
-    try:
-        yield
-    except SharingError:
-        raise
-    except (
-        OSError,
-        ValueError,
-        TypeError,
-        KeyError,
-        IndexError,
-        AttributeError,
-        RuntimeError,
-        RecursionError,
-        OverflowError,
-        EOFError,
-        zipfile.BadZipFile,
-    ):
-        pass
-    else:
-        return
-    raise IntegrityError(
-        "Bundle could not be safely exported, validated, or loaded."
-    ) from None
-
-
-def pairs(items):
-    result = {}
-    for key, value in items:
-        if key in result:
-            invalid()
-        result[key] = value
-    return result
-
-
-def read_json(path, limit):
-    if path.stat().st_size > limit:
-        invalid()
-    return json.loads(
-        path.read_text(encoding="utf-8"),
-        object_pairs_hook=pairs,
-        parse_constant=lambda _: invalid(),
-    )
-
-
-def copy_stream(src, dst, limit):
-    """Copy and hash bounded chunks, including a one-byte overflow probe."""
-    digest = hashlib.sha256()
-    size = 0
-    while chunk := src.read(min(1024**2, limit - size + 1)):
-        size += len(chunk)
-        if size > limit:
-            invalid()
-        digest.update(chunk)
-        dst.write(chunk)
-    return size, digest.hexdigest()
 
 
 def compatible(document):
@@ -324,7 +259,7 @@ def _export_model(
         document["files"] = [dict(path=n, sha256="0" * 64, size_bytes=1) for n in names]
         manifest = parse_manifest(document)
         compatible(document)
-        from .recipe import validate_recipe, canonical
+        from .recipe import canonical, validate_recipe
 
         validate_recipe(recipe, manifest)
         namespace, name = manifest.model_id.split("/")

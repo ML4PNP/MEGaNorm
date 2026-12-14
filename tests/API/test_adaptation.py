@@ -209,7 +209,7 @@ def test_extension_uses_native_synthesis_and_supports_a_sequential_release(
 def test_adaptation_rejects_bad_inputs_before_native_work_and_cleans_failed_output(
     shared_fit, tmp_path, monkeypatch
 ):
-    from meganorm.API import _adaptation
+    from meganorm.API import _modeling
 
     parent, bundle, _ = shared_fit
     local = local_features(tmp_path / "local", parent)
@@ -220,7 +220,7 @@ def test_adaptation_rejects_bad_inputs_before_native_work_and_cleans_failed_outp
         (kwargs["work"] / "partial").write_text("private")
         raise RuntimeError("injected native failure")
 
-    monkeypatch.setattr(_adaptation, "_native_update", fail)
+    monkeypatch.setattr(_modeling, "_native_update", fail)
     for operation in ("transfer", "extend"):
         method = getattr(parent, operation)
         altered = copy.deepcopy(local)
@@ -315,7 +315,7 @@ def test_unreleased_reference_allows_local_transfer_but_cannot_be_relabelled_lat
 def test_extension_missing_synthetic_category_fails_before_fit(
     shared_fit, tmp_path, monkeypatch
 ):
-    from meganorm.API._pcntoolkit import prepare_data
+    from meganorm.API._modeling import prepare_data
 
     parent, _, _ = shared_fit
     reference = features(tmp_path / "reference")

@@ -17,8 +17,8 @@ from pcntoolkit.math_functions.scaler import Scaler
 from meganorm.src.normative_modeling import nm_model_train
 from meganorm.utils.model_output import model_operation, sampling_progress
 from .datasets import _path
-from ._metadata import DEFAULT_ID_COLUMN, normalize_ids, resolve_id_column
-from ._pcntoolkit import extract_test_outputs, prepare_data
+from ._datasets import DEFAULT_ID_COLUMN, normalize_ids, resolve_id_column
+from ._modeling import extract_test_outputs, prepare_data
 from .results import FeatureDataset, NormativeResults, PredictionResults
 from ._provenance import (
     require_compatible_recipes,
@@ -360,7 +360,7 @@ class NormativeModel:
                 raise ValueError("Training and test participant IDs overlap.")
             # Physical membership was checked above. Separate, verified cohorts
             # may legitimately reuse local numbering; qualify before preparation.
-            from ._cohorts import _qualified
+            from ._pipeline import _qualified
 
             frame.index = frame.index.map(lambda value: _qualified("train", value))
             source_train_ids = {
@@ -701,7 +701,7 @@ class NormativeModel:
         errors only; "debug" includes backend messages and configured sampling
         progress bars. Console settings are restored after the call.
         """
-        from ._adaptation import adapt_model
+        from ._modeling import adapt_model
 
         return adapt_model(
             self, data, output_dir=output_dir, operation="transfer", verbosity=verbosity
@@ -765,7 +765,7 @@ class NormativeModel:
         errors only; "debug" includes backend messages and configured sampling
         progress bars. Console settings are restored after the call.
         """
-        from ._adaptation import adapt_model
+        from ._modeling import adapt_model
 
         return adapt_model(
             self,

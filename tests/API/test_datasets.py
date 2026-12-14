@@ -185,7 +185,7 @@ def test_id_column_keyword_alias_and_conflicts(tmp_path, kind):
 def test_saved_dataset_column_settings_reopen_without_deprecation(tmp_path):
     import warnings
     from meganorm.API import Dataset
-    from meganorm.API._slurm_run import _settings
+    from meganorm.API._executors.extraction import _settings
 
     dataset = make_dataset(tmp_path, participant_id_column="subject")
     stored = _settings(dataset)

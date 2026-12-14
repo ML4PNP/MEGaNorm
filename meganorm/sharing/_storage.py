@@ -1,16 +1,16 @@
-"""Bounded atomic local state and cross-process locks for sharing operations."""
+"""Bounded reads, safe errors, atomic state and locks for sharing operations."""
 
-from contextlib import contextmanager
-from functools import wraps
 import hashlib
 import json
 import os
 import stat
-from pathlib import Path
 import tempfile
+import zipfile
+from contextlib import contextmanager
+from functools import wraps
+from pathlib import Path
 
-from .bundle import pairs, invalid, sanitized
-from .errors import IntegrityError, IncompletePublicationError, SharingError
+from .errors import IncompletePublicationError, IntegrityError, SharingError
 
 
 def _clean_errors(operation):
@@ -133,3 +133,67 @@ def locked(root, name):
         yield
     finally:
         lock.release()
+
+
+def invalid():
+    raise IntegrityError("Bundle inventory, bytes, or resource limits are invalid.")
+
+
+@contextmanager
+def sanitized():
+    """Do not expose input-bearing parser/backend exceptions or chained context."""
+    try:
+        yield
+    except SharingError:
+        raise
+    except (
+        OSError,
+        ValueError,
+        TypeError,
+        KeyError,
+        IndexError,
+        AttributeError,
+        RuntimeError,
+        RecursionError,
+        OverflowError,
+        EOFError,
+        zipfile.BadZipFile,
+    ):
+        pass
+    else:
+        return
+    raise IntegrityError(
+        "Bundle could not be safely exported, validated, or loaded."
+    ) from None
+
+
+def pairs(items):
+    result = {}
+    for key, value in items:
+        if key in result:
+            invalid()
+        result[key] = value
+    return result
+
+
+def read_json(path, limit):
+    if path.stat().st_size > limit:
+        invalid()
+    return json.loads(
+        path.read_text(encoding="utf-8"),
+        object_pairs_hook=pairs,
+        parse_constant=lambda _: invalid(),
+    )
+
+
+def copy_stream(src, dst, limit):
+    """Copy and hash bounded chunks, including a one-byte overflow probe."""
+    digest = hashlib.sha256()
+    size = 0
+    while chunk := src.read(min(1024**2, limit - size + 1)):
+        size += len(chunk)
+        if size > limit:
+            invalid()
+        digest.update(chunk)
+        dst.write(chunk)
+    return size, digest.hexdigest()

@@ -11,7 +11,7 @@ import pandas as pd
 import pytest
 from pcntoolkit import HBR
 from meganorm.API import NormativeModel, Share, SlurmExecutor
-from meganorm.API.executors import CoordinationError
+from meganorm.API._executors.checkpoint import CoordinationError
 from support.features import PUBLIC, features
 
 RESPONSES = ["zeta", "alpha", "beta"]

@@ -12,8 +12,8 @@ import pandas as pd
 import pytest
 
 from meganorm.API import Config, Dataset, Pipeline, SlurmExecutor
-from meganorm.API import executors
-from meganorm.API._worker import execute_task
+from meganorm.API._executors import scheduler as executors
+from meganorm.API._executors.worker import execute_task
 from support.pipeline import FEATURE, dataset, worker
 
 
@@ -167,7 +167,7 @@ def test_ambiguous_submission_and_changed_metadata(setup_run):
 
 
 def test_interrupted_accounting_lock_and_damaged_success(setup_run, monkeypatch):
-    from meganorm.API._slurm_run import output_lock
+    from meganorm.API._executors.checkpoint import output_lock
 
     scheduler, cohorts, pipe = setup_run
     monkeypatch.setattr(executors, "_MISSING_LIMIT", 1)
@@ -211,7 +211,7 @@ jobs = json.loads(store.read_text()) if store.exists() else {}
 if name == "sbatch":
     script = sys.stdin.read()
     args = shlex.split(script.splitlines()[-1])
-    if args[-2] == "meganorm.API._detached":
+    if args[-2] == "meganorm.API._executors.extraction":
         directory = Path(args[-1])
         (directory / "batch.sh").write_text(script)
         name = next(a.split("=",1)[1] for a in sys.argv if a.startswith("--job-name="))
@@ -302,7 +302,7 @@ def test_fail_fast_cancels_outstanding_and_preserves_unstarted_cohorts(setup_run
 
 
 def test_publication_interruption_reuses_completed_job(setup_run, monkeypatch):
-    from meganorm.API import _worker
+    from meganorm.API._executors import worker as _worker
 
     scheduler, cohorts, pipe = setup_run
 
@@ -476,7 +476,7 @@ def test_last_cohort_preflight_precedes_submission(setup_run):
 def test_detached_replay_uses_local_frequency_and_detects_changes(
     setup_run, tmp_path, monkeypatch, device
 ):
-    from meganorm.API._detached import coordinate
+    from meganorm.API._executors.extraction import coordinate
     from meganorm.API._provenance import _PipelineContract
 
     scheduler, cohorts, pipe = setup_run
@@ -502,7 +502,7 @@ def test_detached_replay_uses_local_frequency_and_detects_changes(
     coordinators = []
 
     def cluster(argv, **kwargs):
-        if "meganorm.API._detached" in kwargs.get("input", ""):
+        if "meganorm.API._executors.extraction" in kwargs.get("input", ""):
             coordinators.append(argv)
             return SimpleNamespace(returncode=0, stdout="9001", stderr="")
         return scheduler.command(argv, **kwargs)
@@ -596,9 +596,11 @@ os._exit(0)
     # The scheduler now starts its saved batch script. Only the polling interval
     # and window are shortened in this fresh coordinator interpreter.
     args = shlex.split((run.directory / "batch.sh").read_text().splitlines()[-1])[1:]
-    assert args[-4:-1] == [sys.executable, "-m", "meganorm.API._detached"]
+    assert args[-4:-1] == [sys.executable, "-m", "meganorm.API._executors.extraction"]
+    # An already queued coordinator still contains the original module path.
+    args[-2] = "meganorm.API._detached"
     start = """import sys,runpy
-from meganorm.API import executors
+from meganorm.API._executors import scheduler as executors
 executors._MAX_IN_FLIGHT=2
 executors._POLL=0.01
 runpy.run_module(sys.argv.pop(1),run_name='__main__')
@@ -689,7 +691,7 @@ def test_detached_cancel_during_acceptance_and_interrupt_collect(
     import time
     from concurrent.futures import ThreadPoolExecutor
     from threading import Event
-    from meganorm.API._detached import coordinate
+    from meganorm.API._executors.extraction import coordinate
 
     scheduler, cohorts, pipe = setup_run
     received, release = Event(), Event()
@@ -697,7 +699,7 @@ def test_detached_cancel_during_acceptance_and_interrupt_collect(
 
     def cluster(argv, **kwargs):
         script = kwargs.get("input", "")
-        if "meganorm.API._detached" in script:
+        if "meganorm.API._executors.extraction" in script:
             job_id = str(9001 + len(coordinators))
             name = next(
                 arg.split("=", 1)[1] for arg in argv if arg.startswith("--job-name=")
@@ -793,13 +795,13 @@ def test_detached_lost_ack_and_dead_coordinator(setup_run, monkeypatch):
 
 
 def test_detached_partial_result_and_selective_rerun(setup_run, monkeypatch):
-    from meganorm.API._detached import coordinate
+    from meganorm.API._executors.extraction import coordinate
 
     scheduler, cohorts, pipe = setup_run
     scheduler.states = ["OUT_OF_MEMORY", "COMPLETED", "COMPLETED", "COMPLETED"]
 
     def cluster(argv, **kwargs):
-        if "meganorm.API._detached" in kwargs.get("input", ""):
+        if "meganorm.API._executors.extraction" in kwargs.get("input", ""):
             return SimpleNamespace(returncode=0, stdout="9001", stderr="")
         return scheduler.command(argv, **kwargs)
 
@@ -818,7 +820,7 @@ def test_detached_partial_result_and_selective_rerun(setup_run, monkeypatch):
 
 
 def test_status_display_and_log_locations(setup_run, monkeypatch):
-    from meganorm.API._detached import coordinate
+    from meganorm.API._executors.extraction import coordinate
 
     scheduler, cohorts, pipe = setup_run
     requests = []
@@ -826,7 +828,7 @@ def test_status_display_and_log_locations(setup_run, monkeypatch):
     def cluster(argv, **kwargs):
         if argv[0] == "sbatch":
             requests.append(argv)
-            if "meganorm.API._detached" in kwargs["input"]:
+            if "meganorm.API._executors.extraction" in kwargs["input"]:
                 return SimpleNamespace(returncode=0, stdout="9001", stderr="")
         return scheduler.command(argv, **kwargs)
 
@@ -855,13 +857,13 @@ def test_status_display_and_log_locations(setup_run, monkeypatch):
 
 @pytest.fixture
 def partial_reference_run(setup_run, tmp_path, monkeypatch):
-    from meganorm.API._detached import coordinate
+    from meganorm.API._executors.extraction import coordinate
 
     scheduler, _, pipe = setup_run
     requests = []
 
     def cluster(argv, **kwargs):
-        if "meganorm.API._detached" in kwargs.get("input", ""):
+        if "meganorm.API._executors.extraction" in kwargs.get("input", ""):
             requests.append(argv)
             return SimpleNamespace(
                 returncode=0, stdout=str(9000 + len(requests)), stderr=""
@@ -1088,7 +1090,7 @@ def test_overwrite_submission_rejection_preserves_previous_run(
     command = executors._command
 
     def rejected(argv, **kwargs):
-        if "meganorm.API._detached" in kwargs.get("input", ""):
+        if "meganorm.API._executors.extraction" in kwargs.get("input", ""):
             return SimpleNamespace(
                 returncode=1,
                 stdout="",
@@ -1134,7 +1136,7 @@ def test_concurrent_overwrites_accept_only_one_request(
 
     def slow_ack(argv, **kwargs):
         result = command(argv, **kwargs)
-        if "meganorm.API._detached" in kwargs.get("input", ""):
+        if "meganorm.API._executors.extraction" in kwargs.get("input", ""):
             received.set()
             assert release.wait(10)
         return result
@@ -1245,15 +1247,15 @@ def test_update_participant_inputs_and_membership(partial_reference_run):
 def test_revision_reconciles_lost_ack_and_preserves_cancellations(
     setup_run, monkeypatch
 ):
-    from meganorm.API._detached import coordinate
-    from meganorm.API._slurm_run import output_lock
+    from meganorm.API._executors.extraction import coordinate
+    from meganorm.API._executors.checkpoint import output_lock
 
     scheduler, cohorts, pipe = setup_run
     requests = []
     visible = False
 
     def cluster(argv, **kwargs):
-        if "meganorm.API._detached" in kwargs.get("input", ""):
+        if "meganorm.API._executors.extraction" in kwargs.get("input", ""):
             name = next(a.split("=", 1)[1] for a in argv if a.startswith("--job-name="))
             requests.append(name)
             if len(requests) > 1:
@@ -1297,7 +1299,7 @@ def test_revision_reconciles_lost_ack_and_preserves_cancellations(
 
 
 def test_repeated_in_place_repairs(partial_reference_run, monkeypatch):
-    from meganorm.API._detached import coordinate
+    from meganorm.API._executors.extraction import coordinate
     from meganorm.API import pipeline
 
     run, aston, requests, _ = partial_reference_run
@@ -1313,7 +1315,7 @@ def test_repeated_in_place_repairs(partial_reference_run, monkeypatch):
 
     def cluster(argv, **kwargs):
         script = kwargs.get("input", "")
-        if argv[0] == "sbatch" and "meganorm.API._worker" in script:
+        if argv[0] == "sbatch" and "meganorm.API._executors.worker" in script:
             path = Path(shlex.split(script.splitlines()[-1])[-1])
             record = json.loads(path.read_text())["record"]
             logs = run.log_dir / record["dataset"] / record["participant_id"]
@@ -1368,9 +1370,9 @@ def test_repeated_in_place_repairs(partial_reference_run, monkeypatch):
 
 
 def test_open_original_follows_legacy_lineage(setup_run, tmp_path, monkeypatch):
-    from meganorm.API._detached import DetachedRun, coordinate
-    from meganorm.API._slurm_run import _SlurmRun
-    from meganorm.API._worker import _write_json
+    from meganorm.API._executors.extraction import DetachedRun, coordinate
+    from meganorm.API._executors.extraction import _SlurmRun
+    from meganorm.API._executors.checkpoint import _write_json
 
     scheduler, cohorts, pipe = setup_run
     calls = []
@@ -1422,7 +1424,7 @@ def test_open_original_follows_legacy_lineage(setup_run, tmp_path, monkeypatch):
     previous.tasks["two", "000"].with_name("stderr.log").write_text("legacy traceback")
 
     def cluster(argv, **kwargs):
-        if "meganorm.API._detached" in kwargs.get("input", ""):
+        if "meganorm.API._executors.extraction" in kwargs.get("input", ""):
             calls.append(argv)
             return SimpleNamespace(returncode=0, stdout="9010", stderr="")
         return scheduler.command(argv, **kwargs)
@@ -1503,7 +1505,7 @@ def test_metadata_only_update_submits_no_jobs(partial_reference_run):
 
 
 def test_legacy_ambiguity_lists_candidates(tmp_path):
-    from meganorm.API._worker import _write_json
+    from meganorm.API._executors.checkpoint import _write_json
 
     def pointer(root, run, parent=None):
         store = root / ".meganorm-slurm"
@@ -1523,12 +1525,18 @@ def test_legacy_ambiguity_lists_candidates(tmp_path):
     assert all(str(root) in str(error.value) for root in roots)
 
 
-def test_stale_batch_cannot_replace_current_logs(tmp_path):
-    from meganorm.API._slurm_layout import arm_launch
+@pytest.mark.parametrize("legacy", [False, True])
+def test_stale_batch_cannot_replace_current_logs(tmp_path, legacy):
+    from meganorm.API._executors.checkpoint import arm_launch
 
     stdout, stderr = tmp_path / "stdout.log", tmp_path / "stderr.log"
     old = arm_launch(tmp_path, "old", stdout, stderr, participant=True)
     current = arm_launch(tmp_path, "current", stdout, stderr, participant=True)
+    if legacy:
+        import meganorm.API
+
+        path = str(Path(meganorm.API.__file__).with_name("_slurm_layout.py"))
+        old[1] = current[1] = path
     subprocess.run(
         [*current, "/bin/sh", "-c", "echo new; echo diagnostic >&2"], check=True
     )
@@ -1550,7 +1558,7 @@ def test_concurrent_repair_requests_share_handoff(partial_reference_run, monkeyp
 
     def slow_ack(argv, **kwargs):
         reply = command(argv, **kwargs)
-        if "meganorm.API._detached" in kwargs.get("input", ""):
+        if "meganorm.API._executors.extraction" in kwargs.get("input", ""):
             received.set()
             assert release.wait(10)
         return reply
