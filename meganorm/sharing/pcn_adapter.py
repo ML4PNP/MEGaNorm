@@ -721,8 +721,8 @@ def _native_types(regression):
         reject()
 
 
-def validate_adaptation_state(model):
-    """Check the existing HBR profile before local adaptation, without exporting."""
+def validate_adaptation_state(model, *, operation="fit"):
+    """Check an HBR state, including transfer priors when validating a child."""
     from types import SimpleNamespace
     from pcntoolkit import HBR
 
@@ -743,7 +743,7 @@ def validate_adaptation_state(model):
             )
             for name, labels in model.unique_batch_effects.items()
         ],
-        lineage=SimpleNamespace(operation="fit"),
+        lineage=SimpleNamespace(operation=operation),
     )
     for name, regression in [
         (None, model.template_regression_model),

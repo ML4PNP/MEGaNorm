@@ -96,10 +96,11 @@ Here, ``dataset`` is the ``Dataset`` described in :doc:`getting_started`.
 ``Pipeline.run`` also accepts a list of datasets. Describe cohorts with
 different processing needs separately and use a configuration suited to each.
 
-For sensor-space resting-state extraction on SLURM, pass a ``SlurmExecutor``
-to ``Pipeline.run``. Set per-participant resources such as memory, time and
-partition on the executor. See :doc:`getting_started` for the local and SLURM
-examples.
+For sensor-space resting-state extraction on SLURM, create a ``SlurmExecutor``
+and call ``executor.submit(pipeline, datasets)``. Set per-participant resources such
+as memory, time and partition on the executor. See the
+:download:`detached SLURM tutorial <../../notebooks/parallel_execution_tutorial.ipynb>`
+for cluster examples and :doc:`getting_started` for inline execution.
 
 Settings to check for your recordings
 -------------------------------------

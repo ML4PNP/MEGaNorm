@@ -15,7 +15,7 @@ import shutil
 import subprocess
 import sys
 import time as clock
-from typing import TYPE_CHECKING, overload
+from typing import TYPE_CHECKING, Literal, overload
 from uuid import uuid4
 from urllib.parse import quote
 
@@ -150,9 +150,23 @@ class SlurmExecutor(Executor):
         train_fraction: float | None = 0.8,
         random_state: int = 42,
         verbosity: str = "normal",
+        operation: Literal["fit"] = "fit",
     ) -> "ModelRun": ...
 
-    def submit(self, *args, **kwargs):
+    @overload
+    def submit(
+        self,
+        model: "NormativeModel",
+        features: "FeatureDataset",
+        *,
+        operation: Literal["predict", "transfer", "extend"],
+        output_dir: str | Path,
+        batch_size: int = 1,
+        n_synth_samples: int | None = None,
+        verbosity: str = "normal",
+    ) -> "ModelRun": ...
+
+    def submit(self, *args, operation="fit", **kwargs):
         """Submit (pipeline, datasets) for extraction or (model, features) for HBR.
 
         Extraction accepts coordinator_time and overwrite=False. With overwrite,
@@ -165,15 +179,30 @@ class SlurmExecutor(Executor):
         output directory. Fitting requires responses and
         accepts batch_size, test_data, train_fraction, random_state and verbosity
         ("quiet", "normal", or "debug") for worker console output.
-        Both handles can be reopened using the original run output directory.
+        For a fitted HBR model, operation="predict", "transfer", or "extend"
+        accepts features and a new output_dir. All fitted responses are processed
+        in batches of at most batch_size IDPs. Extension also accepts
+        n_synth_samples. Collection returns PredictionResults for prediction,
+        a NormativeModel for transfer/extension, or (model, results) for fitting.
+        Validation precedes submission. Workers use a snapshot of the model and
+        features; later edits to the caller's objects do not change the run.
+        All handles can be reopened using the original run output directory.
         """
         from .modeling import NormativeModel
         from .pipeline import Pipeline
 
         target = args[0] if args else kwargs.get("pipeline", kwargs.get("model"))
         if isinstance(target, Pipeline):
+            if operation != "fit":
+                raise ValueError(
+                    "operation applies only to NormativeModel submissions."
+                )
             return self._submit_pipeline(*args, **kwargs)
         if isinstance(target, NormativeModel):
+            if operation != "fit":
+                from ._model_operations import submit_operation
+
+                return submit_operation(self, *args, operation=operation, **kwargs)
             from ._model_run import submit_fit
 
             return submit_fit(self, *args, **kwargs)
@@ -204,7 +233,7 @@ class SlurmExecutor(Executor):
 
     @staticmethod
     def open_run(output_dir):
-        """Reopen an extraction or HBR fit from its run directory in a project."""
+        """Reopen extraction, fitting, prediction, transfer or extension by directory."""
         from ._detached import DetachedRun
 
         root = Path(output_dir).expanduser().resolve()

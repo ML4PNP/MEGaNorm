@@ -1,6 +1,7 @@
 """Local orchestration around native HBR transfer, synthesis and fitting."""
 
 import copy
+from dataclasses import dataclass
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -19,7 +20,9 @@ from .results import FeatureDataset
 from meganorm.utils.model_output import sampling_progress
 
 
-def _native_update(parent, local, *, operation, count, work, settings, verbosity):
+def _native_update(
+    parent, local, *, operation, count, work, settings, verbosity, synthetic_design=None
+):
     """Use native statistical primitives while controlling ordering and outputs.
 
     PCNToolkit 1.4's NormativeModel.transfer/extend hard-code saving, plotting and
@@ -64,8 +67,12 @@ def _native_update(parent, local, *, operation, count, work, settings, verbosity
         child.predict(local)
         fitted = local
     else:
-        synth = parent.synthesize(
-            n_samples=count, covariate_range_per_batch_effect=True
+        synth = (
+            parent.synthesize(data=synthetic_design)
+            if synthetic_design is not None
+            else parent.synthesize(
+                n_samples=count, covariate_range_per_batch_effect=True
+            )
         )
         parent.postprocess(synth)
         parent.postprocess(local)
@@ -109,10 +116,21 @@ def _native_update(parent, local, *, operation, count, work, settings, verbosity
     return child
 
 
-def adapt_model(
-    model, data, *, output_dir, operation, n_synth_samples=None, verbosity="normal"
-):
-    """Validate and fit privately; publish the local directory only on success."""
+@dataclass
+class _AdaptationPlan:
+    prepared: object
+    frame: pd.DataFrame
+    root: Path
+    record: object
+    keys: frozenset
+    known_ids: frozenset
+    fitting_ids: frozenset
+    lineage: dict
+    datasets: dict
+
+
+def prepare_adaptation(model, data, *, output_dir, operation, n_synth_samples=None):
+    """Validate the complete adaptation before creating outputs or scheduling jobs."""
     frame = model._validated_input(data, operation)
     if json.loads(model._lineage_json)["operation"] == "transfer":
         raise ValueError(
@@ -205,6 +223,93 @@ def adapt_model(
         raise RuntimeError(
             "PCNToolkit preparation unexpectedly changed local participants."
         )
+    return _AdaptationPlan(
+        prepared,
+        frame,
+        root,
+        record,
+        keys,
+        known_ids,
+        fitting_ids,
+        lineage,
+        (
+            {str(k): int(v) for k, v in source.groupby("dataset").size().items()}
+            if "dataset" in source
+            else {}
+        ),
+    )
+
+
+def finish_adaptation(model, plan, backend, runtime, *, work=None):
+    """Restore the same MEGaNorm contract for inline and detached children."""
+    frame, root, record = plan.frame, plan.root, plan.record
+    keys, known_ids, fitting_ids = plan.keys, plan.known_ids, plan.fitting_ids
+    lineage = plan.lineage
+    operation, count = lineage["operation"], lineage["n_synth_samples"]
+    provenance = (
+        PortableProvenance(model.recipe, record._config_json)
+        if model.recipe is not None
+        else None
+    )
+    child = type(model)._from_fitted(
+        backend,
+        provenance=provenance,
+        runtime=runtime,
+        units=model.units,
+        participant_id=model.participant_id,
+        name=model.name,
+        output_dir=root,
+        evaluate=model.evaluate,
+        save_models=model.save_models,
+        save_plots=model.save_plots,
+    )
+    child._lineage_json = json.dumps(lineage, sort_keys=True, allow_nan=False)
+    child._resource_descriptions = copy.deepcopy(model._resource_descriptions)
+    child._fit_provenance = _FitProvenance(
+        record,
+        None,
+        tuple((index, "train") for index in frame.index),
+        keys,
+        known_ids,
+        fitting_ids,
+    )
+    summary = dict(
+        operation=operation,
+        local_participants=len(frame),
+        synthetic_reference_participants=count or 0,
+        datasets=plan.datasets,
+        covariates=list(model.covariates),
+        responses=list(backend.response_vars),
+        batch_effects=list(model.batch_effects),
+        supported_categories=copy.deepcopy(backend.unique_batch_effects),
+        input_scaler=model.input_scaler,
+        output_scaler=model.output_scaler,
+        lineage=lineage,
+        evaluation="in-sample diagnostics only; evaluate separately with predict",
+    )
+    if work is not None:
+        (work / "analysis_summary.json").write_text(
+            json.dumps(summary, indent=2, allow_nan=False), encoding="utf-8"
+        )
+        pd.DataFrame(
+            {"role": "adaptation"},
+            index=pd.Index(frame.index, name=model.participant_id),
+        ).to_csv(work / "participants.csv")
+    return child
+
+
+def adapt_model(
+    model, data, *, output_dir, operation, n_synth_samples=None, verbosity="normal"
+):
+    """Validate and fit privately; publish the local directory only on success."""
+    plan = prepare_adaptation(
+        model,
+        data,
+        output_dir=output_dir,
+        operation=operation,
+        n_synth_samples=n_synth_samples,
+    )
+    root = plan.root
     runtime = capture_runtime_versions()
     root.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix=f".{root.name}-", dir=root.parent) as temporary:
@@ -216,65 +321,14 @@ def adapt_model(
         parent.save_dir = str(work / "reference")
         backend = _native_update(
             parent,
-            prepared,
+            plan.prepared,
             operation=operation,
-            count=count,
+            count=plan.lineage["n_synth_samples"],
             work=work,
             settings=model,
             verbosity=verbosity,
         )
-        provenance = (
-            PortableProvenance(model.recipe, record._config_json)
-            if model.recipe is not None
-            else None
-        )
-        child = type(model)._from_fitted(
-            backend,
-            provenance=provenance,
-            runtime=runtime,
-            units=model.units,
-            participant_id=model.participant_id,
-            name=model.name,
-            output_dir=root,
-            evaluate=model.evaluate,
-            save_models=model.save_models,
-            save_plots=model.save_plots,
-        )
-        child._lineage_json = json.dumps(lineage, sort_keys=True, allow_nan=False)
-        child._resource_descriptions = copy.deepcopy(model._resource_descriptions)
-        child._fit_provenance = _FitProvenance(
-            record,
-            None,
-            tuple((index, "train") for index in frame.index),
-            keys,
-            known_ids,
-            fitting_ids,
-        )
-        summary = dict(
-            operation=operation,
-            local_participants=len(frame),
-            synthetic_reference_participants=count or 0,
-            datasets=(
-                {str(k): int(v) for k, v in source.groupby("dataset").size().items()}
-                if "dataset" in source
-                else {}
-            ),
-            covariates=list(model.covariates),
-            responses=list(backend.response_vars),
-            batch_effects=list(model.batch_effects),
-            supported_categories=copy.deepcopy(backend.unique_batch_effects),
-            input_scaler=model.input_scaler,
-            output_scaler=model.output_scaler,
-            lineage=lineage,
-            evaluation="in-sample diagnostics only; evaluate separately with predict",
-        )
-        (work / "analysis_summary.json").write_text(
-            json.dumps(summary, indent=2, allow_nan=False), encoding="utf-8"
-        )
-        pd.DataFrame(
-            {"role": "adaptation"},
-            index=pd.Index(frame.index, name=model.participant_id),
-        ).to_csv(work / "participants.csv")
+        child = finish_adaptation(model, plan, backend, runtime, work=work)
         if root.exists() or root.is_symlink():
             raise FileExistsError(
                 "Adaptation destination appeared while fitting; choose a new directory."

@@ -809,6 +809,19 @@ class NormativeModel:
         validate_model_values(frame, (*self.covariates, *responses), self.batch_effects)
         return frame[required].copy()
 
+    def _prepare_prediction(self, data):
+        """Validate all responses and batch labels before prediction or submission."""
+        frame = self._validated_input(data, "prediction")
+        for name, labels in self._backend.unique_batch_effects.items():
+            if (
+                frame[name].isna().any()
+                or not frame[name].astype(str).isin(labels).all()
+            ):
+                raise ValueError(
+                    "Unknown batch categories require transfer or extension before prediction."
+                )
+        return frame
+
     @model_operation("Prediction")
     def predict(self, data, *, output_dir=None, verbosity="normal"):
         """Predict and calculate z-scores without refitting or changing model state.
@@ -823,16 +836,8 @@ class NormativeModel:
         errors only; "debug" includes backend messages and configured sampling
         progress bars. Console settings are restored after the call.
         """
-        frame = self._validated_input(data, "prediction")
+        frame = self._prepare_prediction(data)
         responses = tuple(self._backend.response_vars)
-        for name, labels in self._backend.unique_batch_effects.items():
-            if (
-                frame[name].isna().any()
-                or not frame[name].astype(str).isin(labels).all()
-            ):
-                raise ValueError(
-                    "Unknown batch categories require transfer or extension before prediction."
-                )
         output = Path(output_dir).expanduser() if output_dir is not None else None
         if output is not None and (output.exists() or output.is_symlink()):
             raise FileExistsError("Prediction output directory already exists.")

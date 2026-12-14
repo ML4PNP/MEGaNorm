@@ -179,6 +179,67 @@ the entire fit. Interrupting collection leaves active jobs running.
 contain local training data. Only reopen your own trusted run directory.
 Use ``Share.export`` to create the portable model bundle.
 
+Detached prediction, transfer and extension
+-------------------------------------------
+
+For a fitted HBR model, select ``operation="predict"``, ``"transfer"`` or
+``"extend"`` and supply a new ``output_dir``. Omitting ``operation`` retains
+the existing fitting behavior. All fitted IDPs are processed in response
+batches; each job contains at most ``batch_size`` IDPs. Input validation happens
+before submission. The saved model and feature snapshots remain unchanged by
+later edits to notebook variables.
+
+Extract local features using ``reference_model.config``, then split them into
+training and test participants from the same acquisition sites:
+
+.. code-block:: python
+
+   local_train, local_test = local_features.train_test_split(
+       stratify=reference_model.batch_effects, random_state=42,
+   )
+   transfer = executor.submit(
+       reference_model, local_train, operation="transfer",
+       output_dir=project_dir / "models" / "transferred", batch_size=2,
+       verbosity="normal",
+   )
+
+.. code-block:: python
+
+   transfer = SlurmExecutor.open_run(project_dir / "models" / "transferred")
+   local_model = transfer.collect()
+   prediction = executor.submit(
+       local_model, local_test, operation="predict",
+       output_dir=project_dir / "predictions" / "local", batch_size=2,
+   )
+
+.. code-block:: python
+
+   prediction = SlurmExecutor.open_run(project_dir / "predictions" / "local")
+   predictions = prediction.collect()
+
+Prediction returns ``PredictionResults`` with predictions and z-scores in the
+original participant and response order. Unknown site or other batch categories
+require transfer or extension first. Transfer and extension return a complete
+``NormativeModel`` supporting the same sharing API as inline models. Export or
+fetch the reference before submitting adaptation if the child will be shared;
+its parent release identity is captured at submission. No partial model is
+returned while a response batch is incomplete.
+
+To extend instead, submit the original reference with ``operation="extend"``
+and a separate model output directory. Extension retains reference and local
+batch categories. Its optional ``n_synth_samples`` defaults to the reference's
+fitted observation count. Native covariate and batch sampling prepares a shared
+synthetic design once; workers synthesize the IDP values and fit the extended
+models. The reference recipe and parent release identity are retained.
+
+All model operations support ``status()``, ``resubmit()``, ``cancel()`` and
+``SlurmExecutor.open_run(output_dir)``. Retry uses saved scientific inputs and
+retains validated successes; an optional replacement executor can change job
+resources. Confirmed cancellations remain cancelled. Collection can be repeated
+without launching jobs. ``verbosity="quiet"``, ``"normal"`` or ``"debug"``
+controls worker messages while preserving warnings and errors. Existing inline
+``model.predict()``, ``model.transfer()`` and ``model.extend()`` remain available.
+
 .. automodule:: meganorm.API.datasets
    :members: Dataset
 

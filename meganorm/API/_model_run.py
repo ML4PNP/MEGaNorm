@@ -1,4 +1,4 @@
-"""Private, restartable SLURM fits. Checkpoints contain trusted local training data."""
+"""Private, restartable SLURM model operations with trusted local checkpoints."""
 
 from dataclasses import asdict, dataclass
 import json
@@ -126,6 +126,10 @@ def submit_fit(
 
 
 def _run_batch(directory, attempt):
+    if _state(directory.parent).get("operation", "fit") != "fit":
+        from ._model_operations import run_batch
+
+        return run_batch(directory, attempt)
     model, train, test, runtime = _load(directory / "input.pkl")
     if runtime != capture_runtime_versions():
         raise ValueError("Worker runtime differs from submission.")
@@ -182,7 +186,7 @@ def _receipt(output, responses, *, verify):
 
 @dataclass(frozen=True)
 class ModelRun:
-    """A detached model fit, identified by its original output directory."""
+    """A detached model operation, identified by its original output directory."""
 
     output_dir: Path
 
@@ -199,11 +203,16 @@ class ModelRun:
         run = cls(Path(output_dir).expanduser().resolve())
         directory = run.directory
         if directory.is_symlink() or not directory.is_dir():
-            raise ValueError(f"No detached model fit in {run.output_dir}.")
+            raise ValueError(f"No detached model run in {run.output_dir}.")
         if directory.stat().st_uid != os.getuid() or directory.stat().st_mode & 0o077:
             raise PermissionError("Open only your own private model checkpoints.")
         state = _state(directory)
-        if state["version"] != 1 or state["root"] != str(run.output_dir):
+        if (
+            state["version"] not in (1, 2)
+            or state["root"] != str(run.output_dir)
+            or state.get("operation", "fit")
+            not in ("fit", "predict", "transfer", "extend")
+        ):
             raise ValueError("Unsupported or relocated model run.")
         return run
 
@@ -211,13 +220,18 @@ class ModelRun:
     def responses(self):
         return tuple(_state(self.directory)["responses"])
 
+    @property
+    def operation(self):
+        """The submitted operation: fit, predict, transfer or extend."""
+        return _state(self.directory).get("operation", "fit")
+
     def _submit(self, state, indices):
         self.log_dir.mkdir(mode=0o700, exist_ok=True)
         resources = SlurmExecutor(**state["resources"])
         for i in indices:
             batch = state["batches"][i]
             attempt = batch["attempt"] + 1
-            name = "mgn-fit-" + uuid4().hex
+            name = "mgn-" + state.get("operation", "fit") + "-" + uuid4().hex
             stem = self.log_dir / f"batch-{i}-attempt-{attempt}"
             batch.update(
                 attempt=attempt,
@@ -339,7 +353,7 @@ class ModelRun:
         return self
 
     def cancel(self):
-        """Cancel active batch jobs belonging to this fit."""
+        """Cancel active batch jobs belonging to this model run."""
         with _gate(self.directory):
             state = _state(self.directory)
             rows = self._rows(state)
@@ -363,7 +377,13 @@ class ModelRun:
             _save(self.directory, state)
 
     def collect(self):
-        """Wait, validate every batch and return (fitted MEGaNorm model, NormativeResults)."""
+        """Wait and validate all batches, preserving participant and response order.
+
+        Fit returns (NormativeModel, NormativeResults), predict returns
+        PredictionResults, and transfer/extend return a shareable NormativeModel.
+        Interrupting collection leaves submitted jobs running. Repeated collection
+        revalidates checkpoints and reuses the already published outputs.
+        """
         while True:
             with _gate(self.directory):
                 state = _state(self.directory)
@@ -384,11 +404,15 @@ class ModelRun:
                 )
                 if blocked.any():
                     raise CoordinationError(
-                        f"Incomplete fit. Inspect status and batch logs:\n{rows[blocked]}"
+                        f"Incomplete {state.get('operation', 'fit')}. Inspect status and batch logs:\n{rows[blocked]}"
                     )
             time.sleep(executors._POLL)
 
     def _assemble(self, state):
+        if state.get("operation", "fit") != "fit":
+            from ._model_operations import assemble
+
+            return assemble(self, state)
         model, plan, runtime = _load(self.directory / "plan.pkl")
         expected = list(plan.responses)
         if expected != state["responses"]:
