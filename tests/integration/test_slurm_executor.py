@@ -14,7 +14,7 @@ import pytest
 from meganorm.API import Config, Dataset, Pipeline, SlurmExecutor
 from meganorm.API import executors
 from meganorm.API._worker import execute_task
-from support.pipeline import dataset, worker
+from support.pipeline import FEATURE, dataset, worker
 
 
 class Scheduler:
@@ -470,6 +470,93 @@ def test_last_cohort_preflight_precedes_submission(setup_run):
     with pytest.raises((ValueError, FileNotFoundError)):
         pipe.run(cohorts, executor=SlurmExecutor())
     assert not scheduler.jobs
+
+
+@pytest.mark.parametrize("device", ["BTI", "MEGIN"])
+def test_detached_replay_uses_local_frequency_and_detects_changes(
+    setup_run, tmp_path, monkeypatch, device
+):
+    from meganorm.API._detached import coordinate
+    from meganorm.API._provenance import _PipelineContract
+
+    scheduler, cohorts, pipe = setup_run
+    reference = dataset(tmp_path, "reference", count=2)
+    reference.device, reference.line_freq = "BTI", 60
+    reference.units = {"age": "years"}
+    reference_features = Pipeline(
+        config=pipe.config, output_dir=tmp_path / "reference_features"
+    ).run(reference)
+    config = pipe.config.model_copy(deep=True)
+    config._pipeline_contract = _PipelineContract(
+        reference_features.recipe,
+        ("age",),
+        (FEATURE,),
+        ("sex", "site"),
+        "participant_id",
+        (("age", "years"),),
+    )
+    pipe = Pipeline(config=config, output_dir=pipe.output_dir)
+    for cohort in cohorts:
+        cohort.device, cohort.line_freq = device, 50
+        cohort.units = {"age": "years"}
+    coordinators = []
+
+    def cluster(argv, **kwargs):
+        if "meganorm.API._detached" in kwargs.get("input", ""):
+            coordinators.append(argv)
+            return SimpleNamespace(returncode=0, stdout="9001", stderr="")
+        return scheduler.command(argv, **kwargs)
+
+    monkeypatch.setattr(executors, "_command", cluster)
+    executor = SlurmExecutor()
+    if device != "BTI":
+        with pytest.raises(ValueError, match="input_profile.*device"):
+            executor.submit(pipe, cohorts)
+        assert not coordinators and not scheduler.jobs
+        return
+    run = executor.submit(pipe, cohorts)
+    assert len(coordinators) == 1
+    coordinate(run.directory)
+    local = run.collect()
+    assert len(local.data) == len(scheduler.jobs) == 4
+    assert [p["line_freq"] for p in local.recipe.to_dict()["input_profiles"]] == [50]
+    assert [
+        p["line_freq"] for p in reference_features.recipe.to_dict()["input_profiles"]
+    ] == [60]
+    assert local.recipe.sha256 != reference_features.recipe.sha256
+    assert {
+        json.loads(task.read_text())["record"]["line_freq"]
+        for _, task, _ in scheduler.jobs.values()
+    } == {50}
+
+    # Resume must reject a frequency edit to the saved extraction settings even
+    # though both frequencies are compatible with the reference model.
+    checkpoint = pipe.output_dir / ".meganorm-slurm/current.json"
+    original = checkpoint.read_bytes()
+    state = json.loads(original)
+    state["cohorts"][0]["dataset"]["line_freq"] = 60
+    checkpoint.write_text(json.dumps(state))
+    try:
+        with pytest.raises(ValueError, match="Scientific recipe changed"):
+            run.resubmit()
+        assert len(scheduler.jobs) == 4 and len(coordinators) == 1
+    finally:
+        checkpoint.write_bytes(original)
+
+    # A corrected frequency invalidates the affected cohort's saved successes.
+    cohorts[0].line_freq = 60
+    run.resubmit(datasets=cohorts[0])
+    coordinate(run.directory)
+    revised = run.collect()
+    records = [
+        json.loads(task.read_text())["record"]
+        for _, task, _ in list(scheduler.jobs.values())[4:]
+    ]
+    assert [(r["dataset"], r["line_freq"]) for r in records] == [("one", 60)] * 2
+    assert sorted(
+        p["line_freq"] for p in revised.recipe.to_dict()["input_profiles"]
+    ) == [50, 60]
+    assert revised.recipe.sha256 != local.recipe.sha256
 
 
 def test_detached_kernel_shutdown_and_fresh_collection(

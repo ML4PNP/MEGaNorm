@@ -534,10 +534,16 @@ def _reject_differences(differences):
 
 
 def require_compatible_recipes(expected, actual, *, features=True):
-    """One strict policy for replay, fit/test compatibility and prediction."""
+    """Compare scientific settings while allowing site-local mains frequency.
+
+    Ignore only profile identity and line frequency when matching new datasets.
+    Captured recipes retain the actual frequency; exact recipe hashes used for
+    extraction recovery must still distinguish frequency changes.
+    """
     a, b = expected.to_dict(), actual.to_dict()
     profiles = [
-        {k: v for k, v in p.items() if k != "id"} for p in a.pop("input_profiles")
+        {k: v for k, v in p.items() if k not in {"id", "line_freq"}}
+        for p in a.pop("input_profiles")
     ]
     local_profiles = b.pop("input_profiles")
     if not features:
@@ -547,7 +553,7 @@ def require_compatible_recipes(expected, actual, *, features=True):
     differences = [d for d in differences if not d.startswith("recipe.runtime.")]
     differences.extend(_differences(a["runtime"], b["runtime"], "runtime"))
     for local in local_profiles:
-        candidate = {k: v for k, v in local.items() if k != "id"}
+        candidate = {k: v for k, v in local.items() if k not in {"id", "line_freq"}}
         if candidate not in profiles:
             options = [
                 _differences(p, candidate, f"input_profile[{local['id']}]")

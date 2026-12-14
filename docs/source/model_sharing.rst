@@ -173,9 +173,9 @@ analysis directory. To load a copied archive, use
 internal consistency; an independently retained digest identifies the expected
 archive.
 
-``output_dir`` is a reusable parent directory. For ``model_id="mkia83/test"``
+``output_dir`` is a reusable parent directory. For ``model_id="your-account/example-model"``
 and ``version="0.1.0"``, exporting to ``bundles`` returns
-``bundles/mkia83/test/test-0.1.0.zip``. Rerunning the export replaces only that
+``bundles/your-account/example-model/example-model-0.1.0.zip``. Rerunning the export replaces only that
 local archive by default. Pass ``overwrite=False`` to protect an existing
 archive; the resulting ``VersionConflictError`` identifies its path. Changing
 the version retains both archives, and different model IDs share the same parent.
@@ -458,6 +458,18 @@ Describe one local cohort with Dataset, extract its features once using the
 loaded model's Config, then split participants into adaptation and held-out
 test subsets. The participant table provides actual site/sex labels and the
 same age-unit declaration as the reference:
+
+Set ``line_freq`` to the local site's actual mains frequency. It may differ
+from every reference cohort's frequency when the remaining input profile
+matches (for example, BTI/50 Hz locally and BTI/60 Hz in the reference).
+Preprocessing and local feature provenance use that frequency without changing
+the fitted recipe. Device, event settings, required inputs, scientific Config,
+features and covariate units must still be compatible. Age must be numeric and
+use the reference's declared units; frequency compatibility does not convert it.
+
+When a participant table omits ``site``, ``Dataset.name`` supplies the site label.
+Explicit ``site`` labels are preserved, including multiple sites within one
+dataset. Matching acquisition profiles do not merge HBR site categories.
 
 .. code-block:: python
 

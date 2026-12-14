@@ -12,6 +12,66 @@ from meganorm.API import Config, Pipeline, NormativeModel, Share
 from support.pipeline import FEATURE, dataset, worker
 
 
+@pytest.mark.parametrize("explicit_sites", [False, True])
+def test_identical_profiles_keep_acquisition_sites_in_hbr_input(
+    tmp_path, monkeypatch, explicit_sites
+):
+    from pcntoolkit import HBR, NormativeModel as Native
+    from meganorm.API import pipeline
+
+    monkeypatch.setattr(pipeline, "process_participant", worker)
+    datasets = [dataset(tmp_path, name) for name in ("SiteA", "SiteB")]
+    expected = {}
+    for cohort in datasets:
+        path = cohort.demographics
+        table = pd.read_csv(path, sep="\t", dtype={"participant_id": str})
+        labels = (
+            [f"{cohort.name}_{i % 2}" for i in range(len(table))]
+            if explicit_sites
+            else [cohort.name] * len(table)
+        )
+        expected.update(
+            zip((f"{cohort.name}::{i}" for i in table.participant_id), labels)
+        )
+        if explicit_sites:
+            table["site"] = labels
+        else:
+            table = table.drop(columns="site")
+        table.to_csv(path, sep="\t", index=False)
+    features = Pipeline(config=Config(), output_dir=tmp_path / "features").run(datasets)
+    assert len(features.recipe.to_dict()["input_profiles"]) == 1
+    assert features.data.site.to_dict() == expected
+    prepared = []
+
+    class PreparedInput(Exception):
+        pass
+
+    def capture(self, train):
+        prepared.append(train)
+        raise PreparedInput
+
+    monkeypatch.setattr(Native, "fit", capture)
+    model = NormativeModel(
+        estimator=HBR(),
+        covariates=["age"],
+        batch_effects=["site"],
+        output_dir=tmp_path / "model",
+        save_models=False,
+        save_plots=False,
+        evaluate=False,
+    )
+    with pytest.raises(PreparedInput):
+        model.fit(features, responses=[FEATURE], train_fraction=None)
+    train = prepared[0]
+    labels = train.batch_effects.sel(batch_effect_dims="site").values.astype(str)
+    assert dict(zip(train.subject_ids.values.astype(str), labels)) == expected
+    assert set(labels) == (
+        {"SiteA_0", "SiteA_1", "SiteB_0", "SiteB_1"}
+        if explicit_sites
+        else {"SiteA", "SiteB"}
+    )
+
+
 def test_two_cohorts_preserve_source_ids_sites_and_private_output_paths(
     tmp_path, cohorts
 ):
@@ -552,7 +612,7 @@ def test_original_and_loaded_configs_replay_multiple_cohorts(
         ("science", "config.cutoffFreqLow"),
         ("runtime", "runtime.numpy"),
         ("units", "units"),
-        ("profile", "line_freq"),
+        ("profile", "device"),
         ("covariate", "finite real"),
     ],
 )
@@ -579,7 +639,7 @@ def test_replay_preflight_rejects_all_cohorts_before_touching_outputs(
     elif problem == "units":
         cohorts[1].units = {}
     elif problem == "profile":
-        cohorts[1].line_freq = 60
+        cohorts[1].device = "BTI"
     else:
         path = cohorts[1].root / "participants.tsv"
         frame = pd.read_csv(path, sep="\t", dtype={"participant_id": str})

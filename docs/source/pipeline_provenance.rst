@@ -59,6 +59,16 @@ MEG device inference uses the processing engine's rules on the selected
 recordings. Dataset settings, discovery manifests and worker configurations
 are captured before processing, so editing the original objects cannot change
 later participants or cohorts in that run.
+
+For a new dataset, ``Dataset.line_freq`` describes the local recording site's
+mains frequency. A BTI/50 Hz cohort can reuse a BTI/60 Hz reference when the rest
+of its input profile matches. Preprocessing uses the local frequency and records
+it in feature provenance; the fitted recipe stays unchanged. Device, events,
+required inputs, scientific settings, feature definitions and covariate units
+are still checked. This applies to local and SLURM execution and to transfer.
+Recovery of an existing extraction retains exact frequency checks: a changed
+frequency cannot reuse that cohort's previous extraction results.
+
 Local output flags and installation paths are excluded; shared atlases and
 templates are represented by content digests rather than filesystem paths.
 For an independently constructed Config, missing, changing or symlinked resources

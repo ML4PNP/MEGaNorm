@@ -475,12 +475,16 @@ def test_hub_payload_can_finish_after_losing_local_state(providers, bundles, tmp
 def test_fetched_model_runs_pipeline_adapts_and_publishes_a_self_contained_child(
     tmp_path, providers, cohorts, monkeypatch, destination, operation
 ):
-    from meganorm.API import Config, NormativeModel, Pipeline
+    from meganorm.API import Config, NormativeModel, Pipeline, pipeline
     from support.features import PUBLIC
     from meganorm.sharing.huggingface import HuggingFaceTransport
     from meganorm.sharing.zenodo import ZenodoTransport
 
     hub, _ = providers
+    for cohort in cohorts:
+        cohort.device = "BTI"
+        cohort.line_freq = 60
+        cohort.units = {"age": "years"}
     reference_features = Pipeline(
         config=Config(), output_dir=tmp_path / "reference_features", progress=False
     ).run(cohorts)
@@ -519,9 +523,25 @@ def test_fetched_model_runs_pipeline_adapts_and_publishes_a_self_contained_child
         np.testing.assert_allclose(
             getattr(original_predictions, field), getattr(fetched_predictions, field)
         )
+    local_dataset = dataset(tmp_path, "local", site="site_c", offset=100)
+    local_dataset.device = "BTI"
+    local_dataset.line_freq = 50
+    local_dataset.units = {"age": "years"}
+    original_worker = pipeline.process_participant
+    frequencies = []
+
+    def observe_frequency(info, **kwargs):
+        frequencies.append(info["line_freq"])
+        return original_worker(info, **kwargs)
+
+    monkeypatch.setattr(pipeline, "process_participant", observe_frequency)
     local = Pipeline(
         config=loaded.config, output_dir=tmp_path / "local_features", progress=False
-    ).run(dataset(tmp_path, "local", site="site_c", offset=100))
+    ).run(local_dataset)
+    assert frequencies == [50] * len(local.data)
+    assert [p["line_freq"] for p in local.recipe.to_dict()["input_profiles"]] == [50]
+    assert [p["line_freq"] for p in model.recipe.to_dict()["input_profiles"]] == [60]
+    assert loaded.recipe == model.recipe == reference_features.recipe
     local_train, evaluation = local.train_test_split(
         train_fraction=0.75,
         stratify=loaded.batch_effects,
@@ -531,6 +551,10 @@ def test_fetched_model_runs_pipeline_adapts_and_publishes_a_self_contained_child
         local_train, output_dir=tmp_path / "child", **settings
     )
     assert child._fit_provenance.training is local_train._provenance
+    assert loaded.recipe == model.recipe == child.recipe
+    assert [p["line_freq"] for p in local_train.recipe.to_dict()["input_profiles"]] == [
+        50
+    ]
     assert not local_train._provenance.overlaps(evaluation._provenance)
     expected = child.predict(evaluation)
     child_bundle = Share.export(

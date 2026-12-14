@@ -82,14 +82,13 @@ MEGaNorm can be installed directly from PyPI:
 
    pip install meganorm
 
-Alternatively, the Docker image provides a reproducible environment:
+Alternatively, build the Docker environment from your MEGaNorm checkout:
 
 .. code-block:: bash
 
-   docker pull smkia/meganorm:latest
+   docker build -t meganorm:local .
 
-For fully reproducible analyses, replace ``latest`` with a published version
-from the `Docker image tags <https://hub.docker.com/r/smkia/meganorm/tags>`_.
+Record the source revision and resulting image digest for reproducible analyses.
 
 For available releases and package metadata, see the
 `MEGaNorm PyPI page <https://pypi.org/project/meganorm/>`_.
