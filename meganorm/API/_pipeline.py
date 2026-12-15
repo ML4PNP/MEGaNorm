@@ -49,7 +49,10 @@ def process_participant(info, *, participant_id, config_path, temp_dir):
     handlers = list(root.handlers)
     levels = {name: logging.getLogger(name).level for name in names}
     try:
-        main(args)
+        if "_outputs" in info:
+            main(args, outputs=info["_outputs"])
+        else:
+            main(args)
     finally:
         for handler in list(root.handlers):
             if handler not in handlers:
@@ -329,12 +332,18 @@ def _collect_cohorts(pipeline, datasets, manifests, snapshot, root, executor, is
 
     queue_cohorts(executor, manifests, paths["config"])
     for position, dataset in enumerate(datasets):
+        named = not is_erp and getattr(executor, "named_outputs", executor is None)
         runner = Pipeline(
             config=config.model_copy(deep=True),
-            output_dir=root / "Features" / "cohorts" / f"dataset_{position + 1:03d}",
+            output_dir=(
+                root
+                if named
+                else root / "Features" / "cohorts" / f"dataset_{position + 1:03d}"
+            ),
             on_error=pipeline.on_error,
             progress=pipeline.progress,
         )
+        runner._cohort_child = named
         result = None
         accepted = False
         rejection = None
@@ -445,7 +454,7 @@ def _collect_cohorts(pipeline, datasets, manifests, snapshot, root, executor, is
             report()
     if not frames:
         raise _NoUsableParticipants(
-            "All participants failed; inspect per-dataset processing reports."
+            "All participants failed; inspect processing.csv and participant logs."
         )
     data = pd.concat(frames)
     paths["features"].parent.mkdir(parents=True, exist_ok=True)

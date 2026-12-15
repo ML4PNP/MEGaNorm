@@ -90,6 +90,7 @@ def test_pipeline_continue_never_collects_failed_files(
     assert result.data.index.tolist() == ["001"]
     assert result.summary["failed"] == 1
     assert result.processing.loc["002", "status"] == "failed"
+    assert not Path(result.processing.loc["002", "feature_path"]).exists()
 
 
 @pytest.mark.unit
@@ -169,14 +170,14 @@ def test_pipeline_preflights_before_processing(tmp_path, cohort, monkeypatch, ca
 
 
 @pytest.mark.unit
-def test_pipeline_creates_preprocessed_output_directory(tmp_path, cohort, monkeypatch):
+def test_pipeline_routes_optional_derivatives(tmp_path, cohort, monkeypatch):
     from meganorm.API import pipeline
 
     def process(info, **kwargs):
-        expected = kwargs["temp_dir"].parent / "Saved_outputs" / "Preprocessed_data"
-        assert (
-            expected.is_dir()
-        ), "Preprocessed output parent must exist before processing"
+        outputs = info["_outputs"]
+        assert outputs.product_dir("Preprocessed_data") == (
+            tmp_path / "out/Features/cohort/derivatives/Preprocessed_data"
+        )
         write_features(info, **kwargs)
 
     monkeypatch.setattr(pipeline, "process_participant", process)
@@ -297,7 +298,7 @@ def test_rerun_clears_residual_outputs_and_uses_changed_cohort(
     out = tmp_path / "out"
     monkeypatch.setattr(pipeline, "process_participant", write_features)
     pipeline.Pipeline(config=Config(), output_dir=out).run(cohort)
-    residual = out / "Features" / "Saved_outputs" / "Preprocessed_data" / "old.fif"
+    residual = out / "Features/cohort/derivatives/Preprocessed_data/old.fif"
     residual.parent.mkdir(parents=True, exist_ok=True)
     residual.write_text("old preprocessing")
     unrelated = out / "research-notes.txt"
@@ -307,7 +308,7 @@ def test_rerun_clears_residual_outputs_and_uses_changed_cohort(
     def new_features(info, **kwargs):
         # Cleanup and warning must precede processing.
         assert not residual.exists()
-        assert not (out / "Features" / "temp" / "002.csv").exists()
+        assert not (out / "Features" / "cohort" / "participants" / "002.csv").exists()
         assert not (out / "Features" / "all_features.csv").exists()
         assert not (out / "features_with_demographics.csv").exists()
         assert Config.load(str(kwargs["config_path"])).save_preprocessed_data is False
@@ -349,7 +350,7 @@ def test_failed_rerun_removes_previous_aggregate_tables(
             )
     assert not (out / "Features" / "all_features.csv").exists()
     assert not (out / "features_with_demographics.csv").exists()
-    assert not list((out / "Features" / "temp").glob("*.csv"))
+    assert not list((out / "Features" / "cohort" / "participants").glob("*.csv"))
     assert json.loads((out / "run_summary.json").read_text())["succeeded"] == 0
 
 
@@ -375,7 +376,7 @@ def test_partial_rerun_does_not_collect_previous_successes(
         ).run(cohort)
     assert result.data.index.tolist() == ["001"]
     assert result.processing.loc["002", "status"] == "failed"
-    assert not (out / "Features" / "temp" / "002.csv").exists()
+    assert not (out / "Features" / "cohort" / "participants" / "002.csv").exists()
 
 
 @pytest.mark.unit
@@ -961,3 +962,23 @@ def test_model_config_replays_real_erp_and_rejects_changed_events(
             config=loaded.config, output_dir=tmp_path / "mismatch", progress=False
         ).run(dataset)
     assert not (tmp_path / "mismatch").exists()
+
+
+def test_named_outputs_escape_names_and_reject_collisions(
+    tmp_path, cohort, monkeypatch
+):
+    from meganorm.API import pipeline
+
+    cohort.name = "Study/A"
+    out = tmp_path / "out"
+    monkeypatch.setattr(pipeline, "process_participant", write_features)
+    pipe = pipeline.Pipeline(config=Config(), output_dir=out)
+    result = pipe.run(cohort)
+    row = result.processing.loc["001"]
+    assert Path(row.feature_path) == out / "Features/Study%2FA/participants/001.csv"
+    assert Path(row.log_path) == out / "logs/Study%2FA/001/processing.log"
+    assert not (out / "Features/Study%2FA/plots").exists()
+    cohort.name = "all_features.csv"
+    with pytest.raises(ValueError, match="output path"):
+        pipe.run(cohort)
+    assert Path(row.feature_path).is_file()

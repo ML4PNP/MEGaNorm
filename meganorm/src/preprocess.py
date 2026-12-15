@@ -1,3 +1,5 @@
+from meganorm.utils.extraction_paths import product_dir
+
 import os
 import mne
 import json
@@ -2461,11 +2463,9 @@ def auto_reject_segmentation(
 
     logger.info(log_msg)
 
-    save_autoreject_plot_p = os.path.join(
-        project_dir,
-        "Saved_outputs",
-        "auto_reject_plot",
-        f"{subject}_autoreject_res_plot.png",
+    save_autoreject_plot_p = (
+        product_dir(project_dir, "auto_reject_plot")
+        / f"{subject}_autoreject_res_plot.png"
     )
     os.makedirs(os.path.dirname(save_autoreject_plot_p), exist_ok=True)
     fig = reject_log.plot("horizontal", show=False)

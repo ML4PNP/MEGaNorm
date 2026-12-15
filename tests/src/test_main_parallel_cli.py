@@ -160,7 +160,9 @@ def numerical_cli_stubs(monkeypatch):
             None,
         ),
     )
-    monkeypatch.setattr(cli, "set_logger", lambda *args: logging.getLogger("cli-test"))
+    monkeypatch.setattr(
+        cli, "set_logger", lambda *args, **kwargs: logging.getLogger("cli-test")
+    )
     return seen_annotations
 
 

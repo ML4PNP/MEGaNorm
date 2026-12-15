@@ -1,3 +1,5 @@
+from meganorm.utils.extraction_paths import product_dir
+
 import os
 import contextlib
 
@@ -776,7 +778,7 @@ def inverse_solution(
         save_cov_figures(
             noise_cov,
             empty_room_recording.info,
-            out_dir=os.path.join(project_dir, "Saved_outputs", "Covariance_figures"),
+            out_dir=product_dir(project_dir, "Covariance_figures"),
             subject=subject,
             tag="noiseCovariance",
             logger=logger,
@@ -837,7 +839,7 @@ def inverse_solution(
         save_cov_figures(
             data_cov,
             data.info,
-            out_dir=os.path.join(project_dir, "Saved_outputs", "Covariance_figures"),
+            out_dir=product_dir(project_dir, "Covariance_figures"),
             subject=subject,
             tag="dataCovariance",
             logger=logger,
@@ -1188,8 +1190,8 @@ def source_localization(
     ) or kwargs.get("force_new_watershed_bem"):
 
         logger.info("bem surface was not found; Creating a bem surface for the subject")
-        bem_log_path = os.path.join(
-            project_dir, "Saved_outputs", "BEM_logs", f"{subject}_watershed_bem.log"
+        bem_log_path = (
+            product_dir(project_dir, "BEM_logs") / f"{subject}_watershed_bem.log"
         )
         make_bem_model(
             subject=subject,
@@ -1213,7 +1215,7 @@ def source_localization(
         save_bem_figure(
             subject=subject,
             subjects_dir=subjects_dir,
-            out_dir=os.path.join(project_dir, "Saved_outputs", "BEM_figures"),
+            out_dir=product_dir(project_dir, "BEM_figures"),
             orientation=orientation,
             logger=logger,
         )
@@ -1240,12 +1242,8 @@ def source_localization(
             subject=subject,
             subjects_dir=subjects_dir,
             participant_id=participant_id,
-            trans_save_path=os.path.join(
-                project_dir, "Saved_outputs", "transformation_FIF_file"
-            ),
-            scaled_mri_save_path=os.path.join(
-                project_dir, "Saved_outputs", "MRI_templates"
-            ),
+            trans_save_path=product_dir(project_dir, "transformation_FIF_file"),
+            scaled_mri_save_path=product_dir(project_dir, "MRI_templates"),
             **kwargs,
         )
         transformation_matrix = coreg.trans

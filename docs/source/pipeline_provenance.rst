@@ -122,12 +122,22 @@ local anatomy and demographic lookups. A completely failed cohort is visible in
 the combined processing report and per-dataset summary. If every cohort fails,
 the pipeline raises. Incompatible feature schemas always raise.
 
+For new local and SLURM resting-state runs, each dataset has a directory
+under ``Features/``. Its ``participants/`` directory holds one feature CSV per
+participant. Requested figures and saved data appear under ``plots/`` and
+``derivatives/``. The combined manifest, processing table, configuration and
+summary are at the extraction run root. Look up a participant in
+``processing.csv`` for the published feature and log paths. Participant logs
+are under ``logs/<dataset>/<participant>/``. Detached coordinator logs are
+directly under ``logs/``. Dataset path components use the same encoding in
+both trees. Reopening or repairing an older checkpoint retains its layout.
+
 REST reruns retain the existing warning/replacement behavior. ERP runs use unique
 run directories so prior outputs remain available. ``features.load_erp`` accepts
 the qualified combined-table key and resolves the original participant output.
 The returned single-participant ERP result retains its recording-level ID.
 Combined ERP runs also retain QC, schema, dataset settings and optional report
-paths. Child runs live inside the managed ``Features/cohorts`` directory; an
+paths. ERP child runs live inside the managed ``Features/cohorts`` directory; an
 unrelated ``datasets`` directory is never a cleanup target.
 
 Correct or replace a SLURM extraction

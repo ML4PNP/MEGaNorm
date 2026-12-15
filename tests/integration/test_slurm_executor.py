@@ -306,7 +306,7 @@ def test_publication_interruption_reuses_completed_job(setup_run, monkeypatch):
 
     scheduler, cohorts, pipe = setup_run
 
-    def unavailable(*args):
+    def unavailable(*args, **kwargs):
         raise OSError("Temporary filesystem failure")
 
     with monkeypatch.context() as patch:
@@ -824,6 +824,23 @@ def test_status_display_and_log_locations(setup_run, monkeypatch):
 
     scheduler, cohorts, pipe = setup_run
     requests = []
+    from meganorm.API import pipeline
+    extract = pipeline.process_participant
+
+    def worker_with_products(info, **kwargs):
+        extract(info, **kwargs)
+        subject = kwargs["participant_id"]
+        saved = kwargs["temp_dir"].parent / "Saved_outputs"
+        for relative in (
+            f"auto_reject_plot/{subject}.png",
+            f"PSDs/{subject}/spectrum.npy",
+            f"PSDs/{subject}/spectrum.png",
+        ):
+            target = saved / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(b"fixture")
+
+    monkeypatch.setattr(pipeline, "process_participant", worker_with_products)
 
     def cluster(argv, **kwargs):
         if argv[0] == "sbatch":
@@ -842,6 +859,17 @@ def test_status_display_and_log_locations(setup_run, monkeypatch):
             word in display for word in ("COMPLETED", "9001", "one", "two", "Total")
         )
         assert str(pipe.output_dir) not in display
+    result = run.collect()
+    for key, row in result.processing.iterrows():
+        dataset, subject = key.split("::")
+        folder = pipe.output_dir / "Features" / dataset
+        assert Path(row.feature_path) == folder / "participants" / f"{subject}.csv"
+        assert (folder / "plots" / "autoreject" / f"{subject}.png").is_file()
+        assert (folder / "plots" / "psd" / subject / "spectrum.png").is_file()
+        assert (folder / "derivatives" / "PSDs" / subject / "spectrum.npy").is_file()
+        assert not (folder / "config.json").exists()
+        assert Path(row.log_path).parent == run.log_dir / dataset / subject
+    assert not list((pipe.output_dir / "Features").rglob("log_summary"))
     assert run.log_dir == pipe.output_dir / "logs"
     assert "--error=/dev/null" in requests[0]
     for argv in requests[1:]:
@@ -1377,6 +1405,21 @@ def test_open_original_follows_legacy_lineage(setup_run, tmp_path, monkeypatch):
     scheduler, cohorts, pipe = setup_run
     calls = []
 
+    # Create a pre-layout checkpoint with the same worker protocol as an older installation.
+    from meganorm.API._executors import extraction
+
+    dispatch = extraction._dispatch
+
+    def legacy_dispatch(
+        pipeline, executor, datasets, manifests, pointer, state, recovering
+    ):
+        state.pop("named_outputs", None)
+        return dispatch(
+            pipeline, executor, datasets, manifests, pointer, state, recovering
+        )
+
+    monkeypatch.setattr(extraction, "_dispatch", legacy_dispatch)
+
     def legacy(root, parent=None):
         pipeline = Pipeline(config=pipe.config, output_dir=root)
         scheduler.states = ["COMPLETED", "COMPLETED", "OUT_OF_MEMORY", "OUT_OF_MEMORY"]
@@ -1420,6 +1463,7 @@ def test_open_original_follows_legacy_lineage(setup_run, tmp_path, monkeypatch):
     middle = legacy(pipe.output_dir / "revisions" / ("b" * 64), parent)
     leaf_root = middle.parent.parent / "revisions" / ("c" * 64)
     leaf = legacy(leaf_root, middle)
+    monkeypatch.setattr(extraction, "_dispatch", dispatch)
     previous = _SlurmRun(None, leaf, False)
     previous.tasks["two", "000"].with_name("stderr.log").write_text("legacy traceback")
 
@@ -1437,6 +1481,9 @@ def test_open_original_follows_legacy_lineage(setup_run, tmp_path, monkeypatch):
     assert handle.output_dir == pipe.output_dir
     assert (handle.log_dir / "two/000/stderr.log").read_text() == "legacy traceback"
     coordinate(handle.directory)
+    legacy_features = pipe.output_dir / "Features/cohorts/dataset_002/Features/temp"
+    assert (legacy_features / "000.csv").is_file()
+    assert not (pipe.output_dir / "Features/two").exists()
     assert len(calls) == 1
     records = [
         json.loads(task.read_text())["record"]

@@ -223,6 +223,7 @@ def run_slurm(
         ]
         manifests = [_manifest(cohort["records"]) for cohort in state["cohorts"]]
     else:
+        pipeline._check_output_names(datasets)
         manifests = [dataset.discover() for dataset in datasets]
     if not isinstance(executor, SlurmExecutor):
         raise TypeError("SLURM recovery requires a SlurmExecutor.")
@@ -236,6 +237,7 @@ def run_slurm(
     else:
         state = dict(
             version=1,
+            named_outputs=True,
             root=str(root),
             run=uuid4().hex,
             complete=False,
@@ -276,11 +278,12 @@ def _dispatch(pipeline, executor, datasets, manifests, pointer, state, recoverin
         else None
     )
     generation = state["run"] if state.get("in_place") else None
-    if generation:
+    if generation or state.get("named_outputs"):
         logs = pipeline.output_dir / "logs"
     session = _SlurmRun(
         executor, directory, recovering, log_dir=logs, generation=generation
     )
+    session.named_outputs = state.get("named_outputs", False)
     session.restore_revision(state)
     if state.get("detached"):
 
@@ -439,6 +442,8 @@ def prepare_revision(pipeline, executor, handle, state, supplied, *, overwrite=F
         ):
             raise ValueError("Scientific recipe changed since submission.")
     datasets.update(updates)
+    if state.get("named_outputs"):
+        pipeline._check_output_names(datasets.values())
     manifests = _revision_manifests(datasets, previous, updates)
     cohorts, recipe = _capture(pipeline, list(datasets.values()), manifests)
     if not updates and recipe != state["recipe"]:
@@ -498,6 +503,7 @@ def prepare_revision(pipeline, executor, handle, state, supplied, *, overwrite=F
     )
     return dict(
         version=1,
+        named_outputs=state.get("named_outputs", False),
         root=str(pipeline.output_dir),
         in_place=True,
         run=uuid4().hex,

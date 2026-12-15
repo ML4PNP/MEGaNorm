@@ -1,3 +1,5 @@
+from meganorm.utils.extraction_paths import product_dir
+
 import argparse
 import json
 import numpy as np
@@ -181,7 +183,7 @@ def main_argparser(args=None):
     return parser.parse_args(args)
 
 
-def set_logger(args, pakcages_to_silent):
+def set_logger(args, pakcages_to_silent, *, outputs=None):
     """
     Configure a per-subject file logger and silence noisy dependencies.
 
@@ -223,6 +225,8 @@ def set_logger(args, pakcages_to_silent):
     """
     save_dir = os.path.join(Path(args.save_dir).parent, "Saved_outputs", "log_summary")
 
+    if outputs is not None:
+        save_dir = outputs.log_dir
     os.makedirs(save_dir, exist_ok=True)
 
     for handler in logging.root.handlers[:]:
@@ -231,7 +235,10 @@ def set_logger(args, pakcages_to_silent):
     # set the logger
     logging.basicConfig(
         level=logging.INFO,
-        filename=os.path.join(save_dir, f"subject_{args.subject}_report.log"),
+        filename=os.path.join(
+            save_dir,
+            "processing.log" if outputs else f"subject_{args.subject}_report.log",
+        ),
         filemode="w",
         format="%(name)s - %(levelname)s - %(funcName)s - %(message)s",
     )
@@ -243,7 +250,7 @@ def set_logger(args, pakcages_to_silent):
     return logger
 
 
-def main(args):
+def main(args, *, outputs=None):
     """
     Run the full spectral feature extraction pipeline for one subject.
 
@@ -341,7 +348,7 @@ def main(args):
     if args.erp_events is not None:
         raise ValueError("--erp_events requires analysis_type='erp'.")
     os.makedirs(args.save_dir, exist_ok=True)
-    logger = set_logger(args, ["mne", "numexpr", "dipy"])
+    logger = set_logger(args, ["mne", "numexpr", "dipy"], outputs=outputs)
 
     start_time = datetime.now()
     logger.info(f"Starting the process for the subject {args.subject} at {start_time}:")
@@ -370,7 +377,7 @@ def main(args):
             raise FileNotFoundError(error_msg)
 
     current = Path(args.save_dir)
-    project_dir = current.parent
+    project_dir = outputs or current.parent
 
     session = configs.which_meg_session
 
@@ -494,12 +501,7 @@ def main(args):
     )
 
     if configs.save_preprocessed_data:
-        save_prep_path = os.path.join(
-            Path(args.save_dir).parent,
-            "Saved_outputs",
-            "Preprocessed_data",
-            args.subject,
-        )
+        save_prep_path = product_dir(project_dir, "Preprocessed_data") / args.subject
         os.makedirs(os.path.dirname(save_prep_path), exist_ok=True)
         filtered_data.save(f"{save_prep_path}_preproc-raw.fif", overwrite=True)
 
@@ -545,9 +547,7 @@ def main(args):
 
     # ------------------------------------------------------------
     if configs.save_segmented_data:
-        save_segments_path = os.path.join(
-            Path(args.save_dir).parent, "Saved_outputs", "Segments", args.subject
-        )
+        save_segments_path = product_dir(project_dir, "Segments") / args.subject
         os.makedirs(save_segments_path, exist_ok=True)
         segments.save(
             f"{save_segments_path}/{args.subject}-segments-epo.fif", overwrite=True
@@ -584,7 +584,11 @@ def main(args):
             source_space=configs.SL_source_space,
             conductivity=configs.SL_conductivity,
             inverse_operator=configs.SL_inverse_operator,
-            figures_path=os.path.join(args.save_dir, "figures"),
+            figures_path=(
+                outputs.product_dir("figures")
+                if outputs
+                else os.path.join(args.save_dir, "figures")
+            ),
             which_sensor_dict=which_sensor_dict,
             precomputed_trans_path=trans_file,
             demographic_path=args.demographic_path,
@@ -596,9 +600,7 @@ def main(args):
         sl_segments = segments
 
         if configs.save_source_localized_epochs:
-            save_epoch_path = os.path.join(
-                Path(args.save_dir).parent, "Saved_outputs", "Epochs", args.subject
-            )
+            save_epoch_path = product_dir(project_dir, "Epochs") / args.subject
             os.makedirs(save_epoch_path, exist_ok=True)
             segments.save(
                 f"{save_epoch_path}/{args.subject}-SL-epo.fif", overwrite=True
@@ -626,9 +628,7 @@ def main(args):
     )
 
     if configs.save_psds:
-        save_psds_path = os.path.join(
-            Path(args.save_dir).parent, "Saved_outputs", "PSDs", args.subject
-        )
+        save_psds_path = product_dir(project_dir, "PSDs") / args.subject
         os.makedirs(save_psds_path, exist_ok=True)
         np.save(f"{save_psds_path}/{args.subject}-regional-psd.npy", psds)
         np.save(f"{save_psds_path}/{args.subject}-freqs.npy", freqs)
@@ -680,7 +680,11 @@ def main(args):
             which_sensor_dict=which_sensor_dict,
             configs=configs,
             subject=args.subject,
-            out_dir=save_psds_path,
+            out_dir=(
+                outputs.product_dir("PSD_figures") / args.subject
+                if outputs
+                else save_psds_path
+            ),
             raw_sampling_rate=raw_sampling_rate,
             filtered_sampling_rate=sampling_rate,
             sl_segments=sl_segments,

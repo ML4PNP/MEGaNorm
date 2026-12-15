@@ -2,6 +2,8 @@
 
 import copy
 import json
+from contextlib import nullcontext
+from functools import partial
 import logging
 import shutil
 import warnings
@@ -10,7 +12,6 @@ from collections.abc import Sequence
 from typing import Literal
 import pandas as pd
 from meganorm.utils.IO import Config, select_session_path
-from meganorm.utils.parallel import collect_results
 from ._executors.scheduler import Executor
 from .executors import _SerialExecutor
 from .datasets import Dataset, _path
@@ -22,6 +23,8 @@ from ._pipeline import (
     process_participant,
     process_erp_participant,
 )
+from ._executors.checkpoint import component, participant_dir
+from meganorm.utils.extraction_paths import ParticipantOutputs
 from .results import FeatureDataset
 from ._pipeline import serialize_manifest, processing_row, build_run_report
 from ._provenance import (
@@ -34,9 +37,12 @@ from ._provenance import (
 _LOG = logging.getLogger("meganorm.API.pipeline")
 
 
-def _extract_participant(info, *, participant_id, config_path, temp_dir):
+def _extract_participant(info, *, participant_id, config_path, temp_dir, log_root=None):
     """Require each worker invocation to produce a fresh participant file."""
     (temp_dir / f"{participant_id}.csv").unlink(missing_ok=True)
+    if log_root is not None:
+        logs = participant_dir(log_root, (info["dataset"], participant_id))
+        info = dict(info, _outputs=ParticipantOutputs(temp_dir.parent, logs))
     process_participant(
         info, participant_id=participant_id, config_path=config_path, temp_dir=temp_dir
     )
@@ -87,6 +93,7 @@ class Pipeline:
             raise TypeError("config must be an existing MEGaNorm Config.")
         if on_error not in {"raise", "continue"}:
             raise ValueError("on_error must be 'raise' or 'continue'.")
+        self._cohort_child = False
         self.config = config._validated_copy()
         self._contract = self.config._pipeline_contract
         if self._contract is not None:
@@ -364,7 +371,20 @@ class Pipeline:
         with output_lock(self.output_dir):
             return run_slurm(self, executor=executor)
 
+    @staticmethod
+    def _check_output_names(datasets):
+        # The aggregate table shares the Features directory with named cohorts.
+        names = [component(d.name).casefold() for d in datasets]
+        if "all_features.csv" in names or len(set(names)) != len(names):
+            raise ValueError(
+                "Dataset names conflict with another extraction output path."
+            )
+
     def _run_datasets(self, datasets, executor, manifests=None):
+        if self.config.analysis_type != "erp" and getattr(
+            executor, "named_outputs", executor is None
+        ):
+            self._check_output_names(datasets)
         if len(datasets) > 1:
             from ._pipeline import run_cohorts
 
@@ -423,11 +443,12 @@ class Pipeline:
             )
             if len(rows):
                 detail.update(**counts, failed=int(rows.status.eq("failed").sum()))
-        processing.to_csv(paths["processing"])
-        paths["summary"].write_text(json.dumps(summary, indent=2), encoding="utf-8")
+        if not self._cohort_child:
+            processing.to_csv(paths["processing"])
+            paths["summary"].write_text(json.dumps(summary, indent=2), encoding="utf-8")
         self._last_report = processing, summary, manifest, paths, root
 
-    def _worker_config_path(self, config_path):
+    def _worker_config_path(self, config_path, feature_dir):
         """Prepare mutable template derivatives outside verified shared inputs.
 
         A private working copy per dataset also isolates duplicate local subject
@@ -441,7 +462,7 @@ class Pipeline:
             "freesurfer_template_path"
         ]
         source = Path(self.config.freesurfer_template_path)
-        target = self.output_dir / "Features" / "resources" / "template"
+        target = feature_dir / "resources" / "template"
         try:
             shutil.copytree(source, target)
         except OSError as error:
@@ -491,20 +512,30 @@ class Pipeline:
         snapshot = self._snapshot(datasets, manifest)
         from ._executors.extraction import extraction_lock
 
-        with extraction_lock(self.output_dir, executor):
+        with (
+            nullcontext()
+            if self._cohort_child
+            else extraction_lock(self.output_dir, executor)
+        ):
             return self._extract_rest(datasets, manifest, executor, counts, snapshot)
 
     def _extract_rest(self, datasets, manifest, executor, counts, snapshot):
-        self._prepare_outputs(datasets, manifest, executor)
+        if not self._cohort_child:
+            self._prepare_outputs(datasets, manifest, executor)
         root = self.output_dir
-        temp = root / "Features" / "temp"
+        named = getattr(executor, "named_outputs", executor is None)
+        feature_dir = root / "Features"
+        if named:
+            feature_dir = participant_dir(feature_dir, (datasets[0].name,))
+        temp = feature_dir / ("participants" if named else "temp")
         temp.mkdir(parents=True, exist_ok=True)
-        if self.config.save_preprocessed_data:
+        if self.config.save_preprocessed_data and not named:
             (root / "Features" / "Saved_outputs" / "Preprocessed_data").mkdir(
                 parents=True, exist_ok=True
             )
         config_path = root / "config.json"
-        self.config.save(str(config_path), overwrite=True)
+        if not self._cohort_child:
+            self.config.save(str(config_path), overwrite=True)
         rows = []
         successful = {}
         feature_names = None
@@ -533,7 +564,8 @@ class Pipeline:
             "summary": root / "run_summary.json",
         }
         serial_manifest = serialize_manifest(manifest)
-        serial_manifest.to_csv(paths["manifest"], index=False)
+        if not self._cohort_child:
+            serial_manifest.to_csv(paths["manifest"], index=False)
 
         def report():
             table, summary = build_run_report(
@@ -544,20 +576,27 @@ class Pipeline:
                 succeeded=len(successful),
                 demo_names={d.name for d in datasets if d.demographics is not None},
             )
-            table.to_csv(paths["processing"])
-            paths["summary"].write_text(json.dumps(summary, indent=2), encoding="utf-8")
+            if not self._cohort_child:
+                table.to_csv(paths["processing"])
+                paths["summary"].write_text(
+                    json.dumps(summary, indent=2), encoding="utf-8"
+                )
             self._last_report = (table, summary, manifest, paths.copy(), root)
             return table, summary
 
         if self.progress:
             _LOG.info("Found %d participants", len(manifest))
         try:
-            worker_config_path = self._worker_config_path(config_path)
+            worker_config_path = self._worker_config_path(config_path, feature_dir)
             records = manifest.to_dict("records")
             backend = _SerialExecutor() if executor is None else executor
             with backend.execute(
                 records,
-                worker=_extract_participant,
+                worker=(
+                    partial(_extract_participant, log_root=root / "logs")
+                    if named
+                    else _extract_participant
+                ),
                 config_path=worker_config_path,
                 temp_dir=temp,
             ) as result_for:
@@ -571,6 +610,13 @@ class Pipeline:
                         / "log_summary"
                         / f"subject_{participant}_report.log"
                     )
+                    if named:
+                        log = (
+                            participant_dir(
+                                root / "logs", (info["dataset"], participant)
+                            )
+                            / "processing.log"
+                        )
                     row = processing_row(info, feature_path=path, log_path=log)
                     rows.append(row)
                     try:
@@ -622,12 +668,13 @@ class Pipeline:
                                         attempt,
                                         path,
                                         temp,
+                                        named=named,
                                         registry=backend.publication_registry(info),
                                         features_root=backend.directory.parent.parent
                                         / "Features",
                                     )
                                 else:
-                                    publish_attempt(attempt, path, temp)
+                                    publish_attempt(attempt, path, temp, named=named)
                             except OSError as error:
                                 if isinstance(backend, _SlurmRun):
                                     raise CoordinationError(
@@ -636,10 +683,12 @@ class Pipeline:
                                 raise
                         feature_names = names
                         row["status"] = "success"
-                        successful[participant] = info
+                        successful[participant] = frame.assign(subject=participant)
                         if isinstance(backend, _SlurmRun):
                             backend.outcome(info, True)
                     except Exception as error:
+                        if named and executor is None:
+                            path.unlink(missing_ok=True)
                         if isinstance(error, CoordinationError):
                             raise
                         if isinstance(backend, _SlurmRun):
@@ -707,30 +756,17 @@ class Pipeline:
                 raise _NoUsableParticipants(
                     "All participants failed; inspect processing.csv and per-participant logs."
                 )
-            collect_results(
-                str(root / "Features"),
-                successful,
-                str(temp),
-                file_name="all_features",
-                append=False,
-                clean=False,
-            )
-            features_path = root / "Features" / "all_features.csv"
-            features = pd.read_csv(
-                features_path, index_col=0, dtype={0: str, "subject": str}
-            )
-            if features.subject.tolist() != list(successful):
-                raise RuntimeError(
-                    "Collected features do not match current-run successful participants."
-                )
+            features = pd.concat(successful.values())
             features.index = pd.Index(
                 features.subject.to_numpy(), name="participant_id"
             )
-            features.to_csv(features_path)
             data, counts = attach_metadata(features, datasets, manifest)
             data_path = root / "features_with_demographics.csv"
-            data.to_csv(data_path)
-            paths.update(features=features_path, data=data_path)
+            if not self._cohort_child:
+                features_path = root / "Features" / "all_features.csv"
+                features.to_csv(features_path)
+                data.to_csv(data_path)
+                paths.update(features=features_path, data=data_path)
             processing, summary = report()
             if self.progress:
                 _LOG.info(

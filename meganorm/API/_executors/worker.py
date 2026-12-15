@@ -8,6 +8,7 @@ import traceback
 from pathlib import Path
 from uuid import uuid4
 
+from meganorm.utils.extraction_paths import scientific_dir
 from meganorm.utils.IO import Config, select_session_path
 
 from .._pipeline import _FLAGS, WorkerFailure
@@ -54,7 +55,9 @@ def prepare_task(run_dir, info, *, config_path, token=None, logs=None):
         record=record,
     )
     if token is not None:
-        task.update(token=token, logs=str(logs))
+        task["token"] = token
+    if logs is not None:
+        task["logs"] = str(logs)
     directory.mkdir(parents=True, exist_ok=token is not None)
     path = directory / "task.json"
     _write_json(path, task)
@@ -93,8 +96,6 @@ def execute_task(path):
             raise ValueError("Duplicate worker launch.")
         started.write_text(expected)
         logs = Path(task["logs"])
-        (logs / "error.log").unlink(missing_ok=True)
-        (logs / "processing.log").write_text("")
         (directory / "result.json").unlink(missing_ok=True)
         if (directory / "Features").exists():
             shutil.rmtree(directory / "Features")
@@ -108,6 +109,10 @@ def execute_task(path):
     feature = _feature_path(directory, subject)
     # Exclusive creation prevents a duplicate launch from modifying this attempt.
     feature.parent.mkdir(parents=True, exist_ok=False)
+    if "logs" in task:
+        logs = Path(task["logs"])
+        (logs / "error.log").unlink(missing_ok=True)
+        (logs / "processing.log").write_text("")
     result = {"task_sha256": _digest(path)}
     try:
         config_path = Path(task["config"])
@@ -170,7 +175,9 @@ def registered_products(registry, features_root):
     return products
 
 
-def publish_attempt(path, feature, temp_dir, *, registry=None, features_root=None):
+def publish_attempt(
+    path, feature, temp_dir, *, registry=None, features_root=None, named=False
+):
     """Expose validated participant products in the cohort output layout."""
     saved = feature.parent.parent / "Saved_outputs"
     subject = feature.stem
@@ -179,12 +186,19 @@ def publish_attempt(path, feature, temp_dir, *, registry=None, features_root=Non
     temp_dir = Path(temp_dir)
     temp_dir.mkdir(parents=True, exist_ok=True)
     owner = temp_dir / ".attempts" / subject
-    outputs = [] if registry is not None else [(path, owner)]
-    outputs += [
-        (p, temp_dir.parent / p.relative_to(saved.parent))
-        for p in sorted(saved.rglob("*"))
-        if p.is_file()
-    ]
+    outputs = [] if registry is not None or named else [(path, owner)]
+    for source in sorted(saved.rglob("*")):
+        if not source.is_file():
+            continue
+        target = temp_dir.parent / source.relative_to(saved.parent)
+        if named:
+            category, *parts = source.relative_to(saved).parts
+            if category == "log_summary":
+                continue
+            if category == "PSDs" and source.suffix == ".png":
+                category = "PSD_figures"
+            target = scientific_dir(temp_dir.parent, category).joinpath(*parts)
+        outputs.append((source, target))
     outputs.append((feature, temp_dir / feature.name))
     previous = registered_products(registry, features_root) if registry else set()
     for source, target in outputs:

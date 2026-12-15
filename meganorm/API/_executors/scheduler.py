@@ -68,6 +68,7 @@ class _SlurmRun(Executor):
     def __init__(
         self, resources, directory, recovering, *, log_dir=None, generation=None
     ):
+        self.named_outputs = False
         self.generation = generation
         self.log_dir = log_dir
         self.progress_observer = None
@@ -140,10 +141,14 @@ class _SlurmRun(Executor):
 
         self.log_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         directory = (
-            self.log_dir
-            / ("dataset-" + component(key[0]))
-            / ("participant-" + component(key[1]))
-            / f"attempt-{number}"
+            participant_dir(self.log_dir, key)
+            if self.named_outputs
+            else (
+                self.log_dir
+                / ("dataset-" + component(key[0]))
+                / ("participant-" + component(key[1]))
+                / f"attempt-{number}"
+            )
         )
         # A coordinator can stop after preparing a task and before recording its number.
         directory.mkdir(parents=True, exist_ok=True)
@@ -185,7 +190,12 @@ class _SlurmRun(Executor):
                     link.symlink_to(logs / filename)
         else:
             group = hashlib.sha256(json.dumps(key).encode()).hexdigest()
-            task = prepare_task(self.directory / group, info, config_path=config_path)
+            task = prepare_task(
+                self.directory / group,
+                info,
+                config_path=config_path,
+                logs=participant_dir(self.log_dir, key) if self.named_outputs else None,
+            )
             logs = self._attempt_logs(task, key, number)
             name = "mgn-" + task.parent.name
         self.tasks[key] = task
@@ -401,7 +411,7 @@ class _SlurmRun(Executor):
             ),
         )
 
-        if self.generation:
+        if self.generation or self.named_outputs:
             logs = participant_dir(self.log_dir, key)
             processing = logs / "processing.log"
             diagnostics["log_path"] = str(
