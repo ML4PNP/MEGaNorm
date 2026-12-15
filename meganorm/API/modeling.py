@@ -118,6 +118,7 @@ class NormativeModel:
         output_scaler: str = "standardize",
         evaluate: bool = True,
         save_models: bool = True,
+        save_native_results: bool = False,
         save_plots: bool = True,
         missing: Literal["raise", "drop"] = "raise",
         participant_id: str | None = None,
@@ -154,6 +155,7 @@ class NormativeModel:
             save_models,
             save_plots,
         )
+        self.save_native_results = save_native_results
         self.missing = missing
         self._fitted = False
         self._backend = None
@@ -288,7 +290,8 @@ class NormativeModel:
             if_save_models=self.save_models,
             if_save_plots=self.save_plots,
             return_model=True,
-            save_results=self.evaluate,
+            save_results=False,
+            save_dir=root,
             verbosity=verbosity,
         )
         return self._finish_fit(plan, model, training_runtime)
@@ -507,6 +510,28 @@ class NormativeModel:
             "participants.csv",
             "analysis_summary.json",
         ]
+        # Generic directory names can also belong to a different project.
+        # An earlier fit can own these directories even if it was interrupted.
+        summary_path = root / "analysis_summary.json"
+        previous_layout = None
+        if summary_path.is_file() and not summary_path.is_symlink():
+            try:
+                previous_layout = json.loads(summary_path.read_text()).get(
+                    "output_layout"
+                )
+            except (ValueError, AttributeError, UnicodeError):
+                pass
+        for name in ("model", "results", "plots"):
+            path = root / name
+            if (
+                previous_layout != "split"
+                and (path.exists() or path.is_symlink())
+                and (path.is_symlink() or not path.is_dir() or any(path.iterdir()))
+            ):
+                raise FileExistsError(
+                    f"Existing {path} is not a managed fit output. Choose a new output directory."
+                )
+            managed.append(name)
         existing_outputs = [
             root / name
             for name in managed
@@ -540,34 +565,58 @@ class NormativeModel:
                 else:
                     shutil.rmtree(path)
         root.mkdir(parents=True, exist_ok=True)
+        summary_path.write_text(
+            json.dumps({"output_layout": "split", "status": "incomplete"}),
+            encoding="utf-8",
+        )
 
-    def _finish_fit(self, plan, model, training_runtime, *, write=True):
+    def _finish_fit(self, plan, model, training_runtime, *, write=True, legacy=False):
         train, test, responses = plan.train, plan.test, plan.responses
         participants, summary = plan.participants, plan.summary
         provenance = plan.provenance.training
         root = self.output_dir
+        model_root = root / "Normative_models" if legacy else root
+        results_dir = root if legacy else root / "results"
+        paths = {
+            "model_outputs": model_root,
+            "participants": results_dir / "participants.csv",
+        }
+        if write:
+            results_dir.mkdir(exist_ok=True)
+            participants.to_csv(paths["participants"])
         prediction = z_scores = metrics = None
-        if test is not None:
-            prediction, z_scores, metrics = extract_test_outputs(
-                model, test, responses, evaluate=self.evaluate
+        for split, cohort in (("train", train), ("test", test)):
+            if cohort is None or (legacy and split == "train"):
+                continue
+            tables = extract_test_outputs(
+                model, cohort, responses, evaluate=self.evaluate
             )
-        paths = {"model_outputs": root / "Normative_models"}
-        for label, table in [
-            ("predictions", prediction),
-            ("z_scores", z_scores),
-            ("metrics", metrics),
-            ("participants", participants),
-        ]:
-            if table is not None:
-                path = root / f"{label}.csv"
+            if split == "test":
+                prediction, z_scores, metrics = tables
+            for label, table in zip(
+                ("predictions", "z_scores", "metrics"), tables, strict=True
+            ):
+                if table is None:
+                    continue
+                key = label if legacy else f"{label}_{split}"
+                path = results_dir / f"{key}.csv"
+                paths[key] = path
+                if split == "test":
+                    paths[label] = path
                 if write:
                     table.to_csv(path)
-                paths[label] = path
+        if not legacy:
+            summary["output_layout"] = "split"
+            summary["save_native_results"] = self.save_native_results
+            if self.save_native_results:
+                paths["native_results"] = results_dir / "native"
+                if write:
+                    self._write_native_results(paths["native_results"], train, test)
         paths["summary"] = root / "analysis_summary.json"
         if write:
             paths["summary"].write_text(json.dumps(summary, indent=2), encoding="utf-8")
         for folder in ["model", "results", "plots"]:
-            path = root / "Normative_models" / folder
+            path = model_root / folder
             if path.exists():
                 paths[folder] = path
         self._fitted = True
@@ -595,6 +644,25 @@ class NormativeModel:
             training_runtime,
             provenance,
         )
+
+    def _write_native_results(self, destination, train, test):
+        # The native writer merges into existing CSVs and creates lock files.
+        # Stage a fresh export to avoid merging stale columns or publishing locks.
+        with TemporaryDirectory(dir=destination.parent) as stage:
+            for cohort in (train, test):
+                if cohort is None:
+                    continue
+                if self.evaluate:
+                    cohort.save_results(stage)
+                else:
+                    cohort.save_zscores(stage)
+                    cohort.save_centiles(stage)
+                    cohort.save_logp(stage)
+                    if hasattr(cohort, "save_yhat"):
+                        cohort.save_yhat(stage)
+            destination.mkdir(exist_ok=True)
+            for path in Path(stage).glob("*.csv"):
+                path.replace(destination / path.name)
 
     @classmethod
     def _from_fitted(
@@ -626,6 +694,7 @@ class NormativeModel:
             save_models,
             save_plots,
         )
+        model.save_native_results = False
         model.missing = "raise"
         model._fitted, model._backend = True, backend
         model._provenance, model._training_runtime = provenance, runtime

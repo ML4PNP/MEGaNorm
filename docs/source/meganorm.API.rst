@@ -183,6 +183,30 @@ the entire fit. Interrupting collection leaves active jobs running.
 contain local training data. Only reopen your own trusted run directory.
 Use ``Share.export`` to create the portable model bundle.
 
+Local and SLURM fit outputs
+---------------------------
+
+In the fit directory, ``model/`` contains the PCNtoolkit model definition and
+one folder per fitted IDP when model saving is enabled. ``analysis_summary.json``
+records the fit settings and split sizes. Under ``results/``, ``participants.csv``
+records split membership and exclusions. For each available split, MEGaNorm
+writes predictions and z-scores, for example ``predictions_train.csv`` and
+``z_scores_test.csv``. With evaluation enabled, ``metrics_train.csv`` describes
+in-sample performance and ``metrics_test.csv`` describes held-out performance.
+A training-only fit produces only training tables.
+
+Use ``results.paths["z_scores_train"]`` or ``results.paths["z_scores_test"]``
+for the corresponding CSV. The existing ``results.z_scores``,
+``results.predictions``, ``results.metrics`` and their unsuffixed path keys
+still refer to the held-out split when present.
+
+Centiles and log probabilities are available on ``results.train`` and
+``results.test`` when that split exists. Set ``save_native_results=True`` on
+``NormativeModel`` to also export the native PCNtoolkit CSVs in
+``results/native/``. This option applies equally to local and detached fits.
+Existing detached fits reopen from their original run directory and retain
+their original paths, including after a retry.
+
 Detached prediction, transfer and extension
 -------------------------------------------
 

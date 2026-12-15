@@ -45,6 +45,35 @@ def test_real_fit_returns_aligned_tables_and_copies_inputs(tmp_path, model_frame
     assert results.predictions.large.mean() > 100
     assert results.metrics.index.tolist() == ["small", "large"]
     assert all(path.exists() for path in results.paths.values())
+    root = runner.output_dir
+    assert (root / "model" / "normative_model.json").is_file()
+    assert not (root / "Normative_models").exists()
+    assert not (root / "results" / "native").exists()
+    assert not list(root.rglob("*.lock"))
+    assert results.paths["participants"] == root / "results" / "participants.csv"
+    for split, cohort in (("train", results.train), ("test", results.test)):
+        for label, field in (
+            ("predictions", "Yhat"),
+            ("z_scores", "Z"),
+            ("metrics", "statistics"),
+        ):
+            key = f"{label}_{split}"
+            assert results.paths[key] == root / "results" / f"{key}.csv"
+            table = pd.read_csv(
+                results.paths[key], dtype={"participant_id": str}, index_col=0
+            )
+            if field == "statistics":
+                assert list(table.index) == list(results.responses)
+                values = cohort[field].transpose("response_vars", "statistic")
+            else:
+                assert list(table.index.astype(str).str.zfill(3)) == list(
+                    cohort.subject_ids.values
+                )
+                assert list(table.columns) == list(results.responses)
+                values = cohort[field].transpose("observations", "response_vars")
+            np.testing.assert_allclose(table, values)
+            if split == "test":
+                assert results.paths[label] == results.paths[key]
     pd.testing.assert_frame_equal(model_frame, original)
     assert not runner.estimator.is_fitted
     assert set(results.train.subject_ids.values).isdisjoint(
@@ -61,6 +90,8 @@ def test_train_only_and_explicit_test_cohorts(tmp_path, model_frame):
     assert (
         results.test is None and results.predictions is None and results.metrics is None
     )
+    assert not list((runner.output_dir / "results").glob("*_test.csv"))
+    assert results.paths["z_scores_train"].is_file()
     other = analysis(tmp_path / "other")
     results = other.fit(
         model_frame.iloc[:30],
@@ -73,7 +104,7 @@ def test_train_only_and_explicit_test_cohorts(tmp_path, model_frame):
 
 @pytest.mark.integration
 def test_explicit_test_cohort_preserves_native_training_results(tmp_path, model_frame):
-    results = analysis(tmp_path).fit(
+    results = analysis(tmp_path, save_native_results=True).fit(
         model_frame.iloc[:30],
         test_data=model_frame.iloc[30:],
         responses="large",
@@ -85,10 +116,11 @@ def test_explicit_test_cohort_preserves_native_training_results(tmp_path, model_
         (results.test, model_frame.index[30:].tolist()),
     ]:
         table = pd.read_csv(
-            results.paths["results"] / f"Z_{cohort.name}.csv",
+            results.paths["native_results"] / f"Z_{cohort.name}.csv",
             dtype={"subject_ids": str},
         )
         assert table.subject_ids.tolist() == expected_ids
+    assert not list(results.paths["native_results"].glob("*.lock"))
 
 
 @pytest.mark.unit
@@ -149,6 +181,7 @@ def test_drop_records_only_selected_model_missingness(tmp_path, model_frame):
     assert results.summary["eligible"] == 39
     assert results.participants.loc["001", "split"] == "excluded"
     assert results.metrics is None
+    assert not list(results.paths["results"].glob("metrics*.csv"))
     assert results.z_scores is not None
 
 
@@ -429,3 +462,29 @@ def test_custom_id_column_reaches_hbr_preparation_without_changing_ids(
     plan = model._prepare_fit(frame, ["large"], None, None, 42)
     assert list(plan.train.subject_ids.values) == list(frame.index)
     assert model.participant_id_column == "subject"
+
+
+def test_fit_leaves_unowned_results_directory_intact(tmp_path, model_frame):
+    model = analysis(tmp_path)
+    directory = model.output_dir / "results"
+    directory.mkdir(parents=True)
+    source = directory / "observations.csv"
+    source.write_text("original")
+    with pytest.raises(FileExistsError, match="not a managed"):
+        model.fit(model_frame, responses="large")
+    assert source.read_text() == "original"
+
+
+def test_refit_removes_stale_split_and_optional_native_outputs(tmp_path, model_frame):
+    model = analysis(tmp_path, save_native_results=True, evaluate=False)
+    first = model.fit(model_frame, responses="large")
+    native = first.paths["native_results"]
+    assert (native / "Z_test.csv").is_file()
+    assert not list(native.glob("statistics*.csv"))
+    with pytest.warns(UserWarning, match="removed"):
+        second = analysis(tmp_path).fit(
+            model_frame, responses="small", train_fraction=None
+        )
+    assert not native.exists()
+    assert not first.paths["predictions_test"].exists()
+    assert second.paths["metrics_train"].is_file()

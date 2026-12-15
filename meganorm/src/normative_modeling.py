@@ -606,6 +606,7 @@ def nm_model_train(
     *,
     return_model=False,
     save_results=True,
+    save_dir=None,
     verbosity=None,
 ):
     """
@@ -673,6 +674,9 @@ def nm_model_train(
         behavior. Disable when evaluation is off on PCNtoolkit versions whose
         native result writer requires evaluation statistics.
 
+    save_dir : path-like or None, optional
+        Explicit native output root. Defaults to project_dir/Normative_models.
+
     Returns
     -------
     NormativeModel or None
@@ -687,7 +691,11 @@ def nm_model_train(
     if return_model and if_parallel:
         raise ValueError("return_model=True requires local execution.")
 
-    nm_dir = os.path.join(project_dir, "Normative_models")
+    nm_dir = (
+        os.fspath(save_dir)
+        if save_dir is not None
+        else os.path.join(project_dir, "Normative_models")
+    )
     if not os.path.isdir(nm_dir):
         os.mkdir(nm_dir)
 

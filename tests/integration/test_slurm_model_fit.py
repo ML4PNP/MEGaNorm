@@ -53,7 +53,7 @@ from support.features import features
 names=['zeta','alpha','beta']
 data=features(Path('features').resolve(),responses=names)
 model=NormativeModel(estimator=HBR(chains=2,cores=1,draws=12,tune=12,progressbar=False),
-                     covariates=['age'],batch_effects=['sex','site'],output_dir='models/reference',save_plots=False)
+                     covariates=['age'],batch_effects=['sex','site'],output_dir='models/reference',save_plots=False,save_native_results=True)
 """
 
     def process(code):
@@ -101,12 +101,48 @@ assert list(results.predictions)==list(run.responses)
 assert model.diagnostics().divergences.notna().all()
 """)
     model, result = run.collect()
+    for split in ("train", "test"):
+        path = result.paths[f"z_scores_{split}"]
+        assert path == root / "results" / f"z_scores_{split}.csv"
+        assert pd.read_csv(path, index_col=0).columns.tolist() == RESPONSES
+        assert (root / "results" / "native" / f"statistics_{split}.csv").is_file()
+    assert not list((root / "results").rglob("*.lock"))
+    assert (root / "model" / "normative_model.json").is_file()
+    assert not (root / "Normative_models").exists()
+
+    # Pre-layout submissions used version 1 and had no export option.
+    # Replay completed worker receipts in that format, then reopen again.
+    import shutil
+    import cloudpickle
+
+    legacy_root = tmp_path / "old-fit"
+    old = legacy_root / ".meganorm-fit"
+    shutil.copytree(run.directory, old)
+    state_path = old / "state.json"
+    old_state = json.loads(state_path.read_text())
+    old_state.update(version=1, root=str(legacy_root))
+    old_state.pop("collected")
+    state_path.write_text(json.dumps(old_state))
+    checkpoint = old / "plan.pkl"
+    original_model, plan, runtime = cloudpickle.loads(checkpoint.read_bytes())
+    original_model.output_dir = legacy_root
+    del original_model.save_native_results
+    checkpoint.write_bytes(cloudpickle.dumps((original_model, plan, runtime)))
+    _, legacy = SlurmExecutor.open_run(legacy_root).collect()
+    assert legacy.paths["predictions"] == legacy_root / "predictions.csv"
+    assert (legacy_root / "Normative_models" / "results" / "Z_train.csv").is_file()
+    timestamp = legacy.paths["predictions"].stat().st_mtime_ns
+    _, reopened = SlurmExecutor.open_run(legacy_root).collect()
+    assert reopened.paths == legacy.paths
+    assert legacy.paths["predictions"].stat().st_mtime_ns == timestamp
+    assert not (legacy_root / "results").exists()
     data = features(tmp_path / "features", responses=RESPONSES)
     local = NormativeModel(
         estimator=HBR(chains=2, cores=1, draws=12, tune=12, progressbar=False),
         covariates=["age"],
         batch_effects=["sex", "site"],
         output_dir=tmp_path / "serial",
+        save_native_results=True,
         save_plots=False,
     )
     reference = local.fit(data, responses=RESPONSES)
@@ -155,7 +191,6 @@ assert model.diagnostics().divergences.notna().all()
         with pytest.raises(CoordinationError):
             run.collect()
     receipt.write_text(json.dumps(saved))
-    import cloudpickle
     import hashlib
 
     checkpoint = receipt.parent / "results.pkl"

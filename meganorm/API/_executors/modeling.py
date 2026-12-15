@@ -115,7 +115,7 @@ def submit_fit(
                 )
             )
         state = dict(
-            version=1,
+            version=3,
             verbosity=verbosity,
             root=str(root),
             responses=list(plan.responses),
@@ -203,7 +203,7 @@ class ModelRun:
             raise PermissionError("Open only your own private model checkpoints.")
         state = _state(directory)
         if (
-            state["version"] not in (1, 2)
+            state["version"] not in (1, 2, 3)
             or state["root"] != str(run.output_dir)
             or state.get("operation", "fit")
             not in ("fit", "predict", "transfer", "extend", "simulate")
@@ -453,10 +453,11 @@ class ModelRun:
         backend.response_vars = expected
         backend.regression_models = {r: models[r] for r in expected}
         backend.outscalers = {r: scalers[r] for r in expected}
-        folder = self.output_dir / "Normative_models"
+        legacy = state["version"] < 3
+        folder = self.output_dir / "Normative_models" if legacy else self.output_dir
         backend.set_save_dir(str(folder))
         backend.savemodel = model.save_models
-        backend.saveresults = model.evaluate
+        backend.saveresults = legacy and model.evaluate
 
         def combine(chunks):
             merged = xr.concat(
@@ -478,7 +479,7 @@ class ModelRun:
             if model.save_models:
                 backend.save()
             for data in (plan.train, plan.test):
-                if data is not None and model.evaluate:
+                if legacy and data is not None and model.evaluate:
                     data.save_results(str(folder / "results"))
             if model.save_plots:
                 for i, b in enumerate(state["batches"]):
@@ -487,7 +488,9 @@ class ModelRun:
                         shutil.copytree(
                             source, folder / "plots" / f"batch-{i}", dirs_exist_ok=True
                         )
-        results = model._finish_fit(plan, backend, runtime, write=publish)
+        results = model._finish_fit(
+            plan, backend, runtime, write=publish, legacy=legacy
+        )
         if publish:
             state["collected"] = attempts
             _save(self.directory, state)
