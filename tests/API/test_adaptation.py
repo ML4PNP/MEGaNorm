@@ -35,7 +35,7 @@ def test_transfer_preserves_transforms_and_parent_and_roundtrips_all_responses(
     capsys.readouterr()
     child = parent.transfer(local, output_dir=tmp_path / "child", verbosity="quiet")
     assert capsys.readouterr().out == ""
-    assert child.capabilities == ("predict",)
+    assert child.capabilities == ("predict", "simulate")
     assert child._fit_provenance.training is local._provenance
     assert child._backend.unique_batch_effects == {"sex": ["F", "M"], "site": ["C"]}
     assert list(child._backend.response_vars) == ["roi", "other"]
@@ -64,6 +64,13 @@ def test_transfer_preserves_transforms_and_parent_and_roundtrips_all_responses(
     )
     bundle = export_child(child, tmp_path / "bundle", "transferred")
     restored = assert_roundtrip(child, bundle, evaluation, parent)
+    draws = restored.simulate(n=8, random_state=21, verbosity="quiet")
+    assert set(draws.site) == set(restored.simulation_inputs["batch_effects"]["site"])
+    responses = restored.response_table.response.tolist()
+    pd.testing.assert_frame_equal(
+        draws[responses],
+        child.simulate(n=8, random_state=21, verbosity="quiet")[responses],
+    )
     assert restored.manifest.lineage.parent.bundle_sha256 == parent_bundle.bundle_sha256
     assert restored.manifest.lineage.parent.bundle_sha256 != alternate.bundle_sha256
     assert restored.manifest.lineage.operation == "transfer"
@@ -180,7 +187,7 @@ def test_extension_uses_native_synthesis_and_supports_a_sequential_release(
         child._backend.inscalers["age"].to_dict()
         != parent._backend.inscalers["age"].to_dict()
     )
-    assert child.capabilities == ("predict", "transfer", "extend")
+    assert child.capabilities == ("predict", "transfer", "extend", "simulate")
     summary = json.loads((child.output_dir / "analysis_summary.json").read_text())
     assert (
         summary["local_participants"] == 32
@@ -189,6 +196,13 @@ def test_extension_uses_native_synthesis_and_supports_a_sequential_release(
     assert len(pd.read_csv(child.output_dir / "participants.csv")) == 32
     bundle = export_child(child, tmp_path / "bundle", "extended")
     restored = assert_roundtrip(child, bundle, evaluation, parent)
+    draws = restored.simulate(n=8, random_state=21, verbosity="quiet")
+    assert set(draws.site) == set(restored.simulation_inputs["batch_effects"]["site"])
+    responses = restored.response_table.response.tolist()
+    pd.testing.assert_frame_equal(
+        draws[responses],
+        child.simulate(n=8, random_state=21, verbosity="quiet")[responses],
+    )
     assert restored.manifest.lineage.n_synth_samples == 64
     assert restored.manifest.lineage.parent.bundle_sha256 == parent_bundle.bundle_sha256
     with pytest.raises(ValueError, match="overlap"):

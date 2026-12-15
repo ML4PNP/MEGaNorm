@@ -184,7 +184,7 @@ def test_submit_dispatch_and_run_directory(tmp_path):
         covariates=["age"],
         output_dir=project / "models" / "reference",
     )
-    assert len(get_overloads(SlurmExecutor.submit)) == 3
+    assert len(get_overloads(SlurmExecutor.submit)) == 4
     with pytest.raises(TypeError, match="batch_size"):
         executor.submit(pipeline=pipe, datasets=[], batch_size=1)
     with pytest.raises(TypeError, match="coordinator_time"):

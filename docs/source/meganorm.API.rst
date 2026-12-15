@@ -244,6 +244,56 @@ without launching jobs. ``verbosity="quiet"``, ``"normal"`` or ``"debug"``
 controls worker messages while preserving warnings and errors. Existing inline
 ``model.predict()``, ``model.transfer()`` and ``model.extend()`` remain available.
 
+Simulating fitted IDPs
+----------------------
+
+A fitted or fetched model can generate a synthetic cohort without recordings.
+Inspect ``model.simulation_inputs`` for the covariates and batch labels.
+``model.response_table`` lists fitted IDPs in order with available spatial
+annotations. An omitted response selection includes every fitted IDP.
+For a regional model, for example, use
+``model.select_responses(feature="Exponent", regions=["frontal"])`` with
+the exact labels in the table. Use ``channels`` for channel-level fits.
+A whole-head average has no individual channel or region to select.
+
+.. code:: python
+
+   samples = model.simulate(
+       n=50, covariates={"age": (20, 30), "sex": [0, 1]}, random_state=42
+   )
+
+This example assumes sex was fitted as a numeric covariate. For sex fitted
+as a batch effect, pass the fitted labels in ``batch_effects`` instead.
+A tuple draws uniformly over a continuous interval, a list selects discrete
+values, and a scalar fixes a value. The total is 50 participants. By default,
+each batch or discrete covariate includes every eligible level when the
+cohort is large enough. Additional batch draws use fitted marginal counts.
+Additional categorical covariate draws use equal probabilities. Continuous
+defaults use the intersection of fitted ranges for the assigned batch labels.
+
+Declare encoded categorical predictors at fit time using
+``categorical_covariates=["sex", ...]``. By default a numeric covariate named
+sex is treated as categorical. Existing bundles without this declaration
+need an explicit set of codes for a sex covariate. Batch levels are recorded
+separately. Batch dimensions are sampled independently, so specify an explicit
+design when joint frequencies or particular combinations matter.
+
+Pass a DataFrame containing exactly the fitted covariate and batch columns to
+simulate a fixed design. Alternatively supply ``groups`` with an ``n`` in
+each group and optional covariate or batch overrides, for example
+``groups=[{"n": 20, "covariates": {"age": 25}}, {"n": 30, "covariates": {"age": 45}}]``.
+The result is a pandas DataFrame indexed by synthetic IDs, with one row per
+design row and one column per selected response in its original units.
+Each IDP has its own conditional draw. Cross-IDP residual covariance is
+outside the fitted univariate models.
+
+For detached simulation pass the same design settings to
+``executor.submit(model, operation="simulate", output_dir=..., batch_size=...)``.
+Reopen the run directory with ``SlurmExecutor.open_run()``. A retry uses
+the original design and seed. Collection writes ``simulation.csv`` and
+``simulation.json`` there. The latter records the seed, model identity,
+available release identity and bundle digest, and the ordered responses.
+
 .. automodule:: meganorm.API.datasets
    :members: Dataset
 

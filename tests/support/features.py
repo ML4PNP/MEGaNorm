@@ -26,7 +26,14 @@ PUBLIC = dict(
 
 
 def features(
-    root, *, seed=42, responses=("roi",), units=None, config=None, multi=False
+    root,
+    *,
+    seed=42,
+    responses=("roi",),
+    units=None,
+    config=None,
+    multi=False,
+    numeric_sex=False,
 ):
     rng = np.random.default_rng(seed)
     n = 32
@@ -42,6 +49,8 @@ def features(
             [f"PRIVATE_{seed}_{i:03}" for i in range(n)], name="participant_id"
         ),
     )
+    if numeric_sex:
+        frame["sex"] = frame.sex.map({"F": 0, "M": 1})
     for i, name in enumerate(responses):
         frame[name] = (i + 1) * (1 + 0.03 * frame.age + rng.normal(0, 0.3, n))
     datasets = [

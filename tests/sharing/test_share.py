@@ -22,9 +22,9 @@ def test_bundle_owns_complete_recipe_and_safe_public_metadata(shared_fit):
     assert loaded.recipe == model.recipe and loaded.units == model.units
     assert loaded._fit_provenance is None
     expected = (
-        ("predict", "transfer", "extend")
+        ("predict", "transfer", "extend", "simulate")
         if type(model.estimator) is HBR
-        else ("predict",)
+        else ("predict", "simulate")
     )
     assert loaded.capabilities == model.capabilities == expected
     with zipfile.ZipFile(bundle.path) as archive:

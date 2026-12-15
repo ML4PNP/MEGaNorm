@@ -256,3 +256,48 @@ def test_operation_preflight_never_submits_invalid_inputs(
         )
     assert not root.exists()
     assert not scheduler.calls
+
+
+@pytest.mark.parametrize("shared_fit", ["hbr-multi"], indirect=True)
+def test_detached_simulation_reopen_and_retry(shared_fit, scheduler, tmp_path):
+    parent = Share.load(shared_fit[1])
+    options = dict(
+        groups=[
+            dict(n=4, batch_effects={"site": "A"}),
+            dict(n=6, batch_effects={"site": "B"}),
+        ],
+        covariates={"age": (20, 30)},
+        responses=["other", "roi"],
+        random_state=321,
+        verbosity="quiet",
+    )
+    expected = parent.simulate(**options)
+    root = tmp_path / "synthetic"
+    run = SlurmExecutor().submit(
+        parent, operation="simulate", output_dir=root, batch_size=1, **options
+    )
+    scheduler.execute("1")
+    scheduler.states["2"] = "FAILED"
+    with pytest.raises(CoordinationError, match="Incomplete simulate"):
+        run.collect()
+    run.resubmit()
+    assert run.status().job_id.tolist() == ["1", "3"]
+    scheduler.execute("3")
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys; from meganorm.API import SlurmExecutor; SlurmExecutor.open_run(sys.argv[1]).collect().to_pickle(sys.argv[2])",
+            str(root),
+            str(tmp_path / "result.pkl"),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+    assert result.returncode == 0, result.stderr
+    actual = pd.read_pickle(tmp_path / "result.pkl")
+    pd.testing.assert_frame_equal(actual, expected)
+    assert actual.site.tolist() == ["A"] * 4 + ["B"] * 6
+    assert actual.attrs == json.loads((root / "simulation.json").read_text())
+    assert (root / "simulation.csv").is_file()

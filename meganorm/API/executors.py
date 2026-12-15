@@ -21,6 +21,7 @@ __all__ = [
 ]
 
 if TYPE_CHECKING:
+    from pandas import DataFrame
     from ._executors.extraction import DetachedRun
     from ._executors.modeling import ModelRun
     from .datasets import Dataset
@@ -144,6 +145,24 @@ class SlurmExecutor(Executor):
         verbosity: str = "normal",
     ) -> "ModelRun": ...
 
+    @overload
+    def submit(
+        self,
+        model: "NormativeModel",
+        design: "DataFrame | None" = None,
+        *,
+        operation: Literal["simulate"],
+        output_dir: str | Path,
+        batch_size: int = 1,
+        n: int | None = None,
+        covariates: dict | None = None,
+        batch_effects: dict | None = None,
+        groups: Sequence[dict] | None = None,
+        responses: Sequence[str] | str | None = None,
+        random_state: int | None = None,
+        verbosity: str = "normal",
+    ) -> "ModelRun": ...
+
     def submit(self, *args, operation="fit", **kwargs):
         """Submit (pipeline, datasets) for extraction or (model, features) for HBR.
 
@@ -162,6 +181,8 @@ class SlurmExecutor(Executor):
         in batches of at most batch_size IDPs. Extension also accepts
         n_synth_samples. Collection returns PredictionResults for prediction,
         a NormativeModel for transfer/extension, or (model, results) for fitting.
+        For simulation, pass operation="simulate", a new output_dir, and the same
+        design or cohort arguments as model.simulate(). Collection returns a DataFrame.
         Validation precedes submission. Workers use a snapshot of the model and
         features; later edits to the caller's objects do not change the run.
         All handles can be reopened using the original run output directory.

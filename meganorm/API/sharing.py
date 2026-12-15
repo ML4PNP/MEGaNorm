@@ -167,7 +167,19 @@ class Share:
                 for i, name in enumerate(backend.response_vars)
             ],
             covariates=[
-                dict(name=name, kind="continuous", unit=model._units.get(name))
+                (
+                    dict(
+                        name=name,
+                        kind="categorical",
+                        unit=model._units.get(name),
+                        categories=[
+                            dict(label=str(value), code=i)
+                            for i, value in enumerate(model._categorical_levels[name])
+                        ],
+                    )
+                    if name in model._categorical_levels
+                    else dict(name=name, kind="continuous", unit=model._units.get(name))
+                )
                 for name in backend.covariates
             ],
             batch_effects=[
@@ -248,6 +260,11 @@ class Share:
             units={c.name: c.unit for c in manifest.covariates},
             participant_id=manifest.participant_id,
             name=manifest.model_id,
+            categorical_levels={
+                c.name: [float(v.label) for v in c.categories]
+                for c in manifest.covariates
+                if c.kind == "categorical"
+            },
         )
         model._manifest = manifest
         model._bundle_sha256 = digest

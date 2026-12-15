@@ -16,7 +16,7 @@ from uuid import uuid4
 import numpy as np
 import pandas as pd
 import xarray as xr
-from pcntoolkit import HBR, NormData, Runner
+from pcntoolkit import HBR, Runner
 from pcntoolkit import NormativeModel as NativeModel
 
 from meganorm.sharing.pcn_adapter import primitive, validate_adaptation_state
@@ -25,6 +25,8 @@ from meganorm.utils.model_output import model_operation, model_output, sampling_
 
 from .._modeling import (
     _native_update,
+    _subset_backend,
+    _synthetic_design,
     extract_test_outputs,
     finish_adaptation,
     prepare_adaptation,
@@ -204,7 +206,7 @@ class ModelRun:
             state["version"] not in (1, 2)
             or state["root"] != str(run.output_dir)
             or state.get("operation", "fit")
-            not in ("fit", "predict", "transfer", "extend")
+            not in ("fit", "predict", "transfer", "extend", "simulate")
         ):
             raise ValueError("Unsupported or relocated model run.")
         return run
@@ -215,7 +217,7 @@ class ModelRun:
 
     @property
     def operation(self):
-        """The submitted operation: fit, predict, transfer or extend."""
+        """Name of the submitted model operation."""
         return _state(self.directory).get("operation", "fit")
 
     def _submit(self, state, indices):
@@ -492,64 +494,30 @@ class ModelRun:
         return model, results
 
 
-def _subset_backend(backend, responses):
-    """Copy only the requested fitted IDPs, without process-local PyMC graphs."""
-    part = copy.copy(backend)
-    part.response_vars = list(responses)
-    part.outscalers = {r: backend.outscalers[r] for r in responses}
-    part.regression_models = {r: copy.copy(backend[r]) for r in responses}
-    for regression in part.regression_models.values():
-        regression.pymc_model = None
-    part = copy.deepcopy(part)
-    part.savemodel = part.saveresults = part.saveplots = part.evaluate_model = False
-    return part
-
-
-def _synthetic_design(parent, count):
-    """Use native sampling once; workers synthesize responses on this same design."""
-    batches = parent.sample_batch_effects(count)
-    covariates = parent.sample_covariates(batches, True)
-    for name, labels in parent.unique_batch_effects.items():
-        if not set(labels) <= set(
-            batches.sel(batch_effect_dims=name).values.astype(str)
-        ):
-            raise ValueError(
-                "Synthetic reference sampling omitted a batch category; increase n_synth_samples and retry."
-            )
-    if not np.isfinite(covariates.values).all():
-        raise ValueError("Synthetic reference covariates must be finite.")
-    return NormData(
-        name="synthesized",
-        data_vars={
-            "X": covariates,
-            "batch_effects": batches,
-            "subject_ids": xr.DataArray(np.arange(count), dims=("observations",)),
-        },
-        coords={
-            "observations": np.arange(count),
-            "response_vars": parent.response_vars,
-        },
-        attrs={"real_ids": False},
-    )
-
-
 @model_operation("Model submission")
 def submit_operation(
     executor,
     model,
-    features,
+    features=None,
     *,
     operation,
     output_dir,
     batch_size=1,
     n_synth_samples=None,
     verbosity="normal",
+    **simulation_options,
 ):
-    if operation not in ("predict", "transfer", "extend"):
-        raise ValueError("operation must be 'fit', 'predict', 'transfer', or 'extend'.")
-    if not isinstance(model.estimator, HBR):
+    from .. import _simulation
+
+    if simulation_options and operation != "simulate":
+        raise TypeError("Simulation options apply only to simulate.")
+    if operation not in ("predict", "transfer", "extend", "simulate"):
+        raise ValueError(
+            "operation must be 'fit', 'predict', 'transfer', 'extend', or 'simulate'."
+        )
+    if operation != "simulate" and not isinstance(model.estimator, HBR):
         raise ValueError("Detached model operations require an HBR model.")
-    if not isinstance(features, FeatureDataset):
+    if operation != "simulate" and not isinstance(features, FeatureDataset):
         raise TypeError("Pass a collected FeatureDataset to submit().")
     if type(batch_size) is not int or batch_size < 1:
         raise ValueError("batch_size must be a positive integer.")
@@ -560,7 +528,22 @@ def submit_operation(
         raise FileExistsError("Model output directory already exists.")
     root = root.resolve()
     adaptation = None
-    if operation == "predict":
+    simulation = None
+    if operation == "simulate":
+        if features is not None and "design" in simulation_options:
+            raise TypeError("Supply the design once.")
+        if root.exists() or (
+            model.output_dir and root.is_relative_to(Path(model.output_dir).resolve())
+        ):
+            raise ValueError(
+                "Choose a new simulation directory outside the fitted model."
+            )
+        frame, responses, seed = _simulation.prepare(
+            model, simulation_options.pop("design", features), **simulation_options
+        )
+        simulation = _simulation.metadata(model, responses, seed)
+        prepared = _simulation.native_design(frame, model._backend, responses)
+    elif operation == "predict":
         frame = model._prepare_prediction(features)
         if root.exists() or root.is_symlink():
             raise FileExistsError("Prediction output directory already exists.")
@@ -591,18 +574,28 @@ def submit_operation(
             n_synth_samples=n_synth_samples,
         )
         frame, prepared = adaptation.frame, adaptation.prepared
-    cores = max(
-        model.estimator.cores,
-        *(r.cores for r in model._backend.regression_models.values()),
+    cores = (
+        1
+        if simulation
+        else max(
+            model.estimator.cores,
+            *(r.cores for r in model._backend.regression_models.values()),
+        )
     )
     if executor.cpus_per_task < cores:
         raise ValueError("Request at least as many CPUs per job as HBR cores.")
     executor.check_environment()
-    responses = list(model._backend.response_vars)
-    snapshot = copy.copy(model)
-    snapshot._backend = _subset_backend(model._backend, responses)
+    snapshot = None
+    if simulation is None:
+        responses = list(model._backend.response_vars)
+        snapshot = copy.copy(model)
+        snapshot._backend = _subset_backend(model._backend, responses)
     design = (
-        _synthetic_design(snapshot._backend, adaptation.lineage["n_synth_samples"])
+        _synthetic_design(
+            snapshot._backend,
+            adaptation.lineage["n_synth_samples"],
+            model._categorical_levels,
+        )
         if operation == "extend"
         else None
     )
@@ -637,7 +630,7 @@ def submit_operation(
                 _dump(
                     directory / "input.pkl",
                     (
-                        _subset_backend(snapshot._backend, names),
+                        _subset_backend(model._backend, names),
                         chunk,
                         design.sel(response_vars=names) if design is not None else None,
                         settings,
@@ -658,6 +651,8 @@ def submit_operation(
                     adaptation.lineage["n_synth_samples"] if adaptation else None
                 ),
             )
+            if simulation is not None:
+                state["simulation"] = simulation
             _save(staging, state)
             staging.rename(run.directory)
     except BaseException:
@@ -684,7 +679,11 @@ def run_batch(directory, attempt):
     responses = local.response_vars.values.tolist()
     ids = tuple(local.subject_ids.values.astype(str))
     with model_output(verbosity, operation.capitalize() + " batch"):
-        if operation == "predict":
+        if operation == "simulate":
+            from .._simulation import draw
+
+            result = draw(parent, local, state["simulation"]["random_state"], verbosity)
+        elif operation == "predict":
             with sampling_progress(parent, verbosity):
                 parent.predict(local)
             predictions, z_scores, _ = extract_test_outputs(
@@ -757,7 +756,15 @@ def assemble(run, state):
             part, observed_ids = _load(output / "results.pkl")
             if observed_ids != ids:
                 raise ValueError("Participant identity mismatch.")
-            if plan.operation == "predict":
+            if plan.operation == "simulate":
+                if (
+                    not isinstance(part, pd.DataFrame)
+                    or tuple(part.index) != ids
+                    or list(part.columns) != names
+                    or not np.isfinite(part.to_numpy()).all()
+                ):
+                    raise ValueError("Misaligned or nonfinite simulation batch.")
+            elif plan.operation == "predict":
                 _check_predictions(part, ids, names)
             else:
                 validate_adaptation_state(part, operation=plan.operation)
@@ -781,7 +788,7 @@ def assemble(run, state):
             raise CoordinationError(
                 f"Invalid output for batch {i}: {error}. Use resubmit()."
             ) from error
-    if plan.operation != "predict" and any(
+    if plan.operation in ("transfer", "extend") and any(
         _common_contract(part) != _common_contract(parts[0]) for part in parts[1:]
     ):
         # No inconsistent batch is a valid baseline for repairing the others.
@@ -793,7 +800,18 @@ def assemble(run, state):
         )
     attempts = [b["attempt"] for b in state["batches"]]
     publish = state.get("collected") != attempts
-    if plan.operation == "predict":
+    if plan.operation == "simulate":
+        result = pd.concat(
+            [plan.frame, pd.concat(parts, axis=1).loc[:, expected]], axis=1
+        )
+        result.attrs = state["simulation"]
+        if publish:
+            with TemporaryDirectory(dir=run.output_dir) as temporary:
+                path = Path(temporary) / "simulation.csv"
+                result.to_csv(path)
+                path.replace(run.output_dir / path.name)
+            _write_json(run.output_dir / "simulation.json", result.attrs)
+    elif plan.operation == "predict":
         result = PredictionResults(
             pd.concat([p.predictions for p in parts], axis=1).loc[:, expected],
             pd.concat([p.z_scores for p in parts], axis=1).loc[:, expected],

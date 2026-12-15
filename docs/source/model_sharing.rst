@@ -549,7 +549,7 @@ values, adaptation fails without leaving a partial child.
 Transfer and extension above are alternative operations on the same reference.
 Do not treat the same local rows as fresh data for a second update. Extended
 references support subsequent extension or transfer. Transferred local models
-support prediction and sharing; further adaptation is deliberately unavailable
+support prediction, simulation and sharing; further adaptation is deliberately unavailable
 through this interface. Inspect ``model.capabilities`` for supported operations.
 
 Share a child and retain its direct parent

@@ -8,6 +8,8 @@ from tempfile import TemporaryDirectory
 
 import numpy as np
 import pandas as pd
+import xarray as xr
+from pcntoolkit import NormData
 from pcntoolkit import NormativeModel as NativeModel
 
 from meganorm.sharing.errors import CompatibilityError
@@ -72,8 +74,6 @@ def prepare_data(
     """
     import inspect
 
-    from pcntoolkit import NormData
-
     from meganorm.src.normative_modeling import prepare_nm_data
 
     parameters = inspect.signature(NormData.from_dataframe).parameters
@@ -108,6 +108,56 @@ def prepare_data(
             random_state=random_state,
         )
     return data
+
+
+def _subset_backend(backend, responses):
+    """Copy only the requested fitted IDPs, without process-local PyMC graphs."""
+    part = copy.copy(backend)
+    part.response_vars = list(responses)
+    part.outscalers = {r: backend.outscalers[r] for r in responses}
+    part.regression_models = {r: copy.copy(backend[r]) for r in responses}
+    for regression in part.regression_models.values():
+        regression.pymc_model = None
+    part = copy.deepcopy(part)
+    part.savemodel = part.saveresults = part.saveplots = part.evaluate_model = False
+    return part
+
+
+def _synthetic_design(parent, count, categorical_levels=None):
+    """Use native sampling once; workers synthesize responses on this same design."""
+    batches = parent.sample_batch_effects(count)
+    covariates = parent.sample_covariates(batches, True)
+    for name, levels in (categorical_levels or {}).items():
+        if count < len(levels):
+            raise ValueError(
+                f"Increase n_synth_samples to include all fitted {name} levels."
+            )
+        values = np.concatenate(
+            [levels, np.random.choice(levels, size=count - len(levels))]
+        )
+        covariates.loc[dict(covariates=name)] = np.random.permutation(values)
+    for name, labels in parent.unique_batch_effects.items():
+        if not set(labels) <= set(
+            batches.sel(batch_effect_dims=name).values.astype(str)
+        ):
+            raise ValueError(
+                "Synthetic reference sampling omitted a batch category; increase n_synth_samples and retry."
+            )
+    if not np.isfinite(covariates.values).all():
+        raise ValueError("Synthetic reference covariates must be finite.")
+    return NormData(
+        name="synthesized",
+        data_vars={
+            "X": covariates,
+            "batch_effects": batches,
+            "subject_ids": xr.DataArray(np.arange(count), dims=("observations",)),
+        },
+        coords={
+            "observations": np.arange(count),
+            "response_vars": parent.response_vars,
+        },
+        attrs={"real_ids": False},
+    )
 
 
 def _native_update(
@@ -341,8 +391,15 @@ def finish_adaptation(model, plan, backend, runtime, *, work=None):
         if model.recipe is not None
         else None
     )
+    categories = {}
+    for name, levels in model._categorical_levels.items():
+        local_levels = set(frame[name].astype(float))
+        categories[name] = sorted(
+            local_levels.union(levels) if operation == "extend" else local_levels
+        )
     child = type(model)._from_fitted(
         backend,
+        categorical_levels=categories,
         provenance=provenance,
         runtime=runtime,
         units=model.units,
@@ -409,6 +466,11 @@ def adapt_model(
             parent.evaluate_model
         ) = False
         parent.save_dir = str(work / "reference")
+        design = None
+        if operation == "extend" and model._categorical_levels:
+            design = _synthetic_design(
+                parent, plan.lineage["n_synth_samples"], model._categorical_levels
+            )
         backend = _native_update(
             parent,
             plan.prepared,
@@ -416,6 +478,7 @@ def adapt_model(
             count=plan.lineage["n_synth_samples"],
             work=work,
             settings=model,
+            synthetic_design=design,
             verbosity=verbosity,
         )
         child = finish_adaptation(model, plan, backend, runtime, work=work)

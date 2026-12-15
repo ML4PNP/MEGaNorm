@@ -110,6 +110,7 @@ class NormativeModel:
         estimator: RegressionModel,
         covariates: Sequence[str],
         batch_effects: Sequence[str] = (),
+        categorical_covariates: Sequence[str] | None = None,
         output_dir: str | Path,
         name: str = "meganorm",
         participant_id_column: str = DEFAULT_ID_COLUMN,
@@ -127,6 +128,15 @@ class NormativeModel:
             )
         self.estimator = copy.deepcopy(estimator)
         self.covariates = _names(covariates, "covariates")
+        if categorical_covariates is None:
+            categorical_covariates = [
+                c for c in self.covariates if c.casefold() == "sex"
+            ]
+        self.categorical_covariates = _names(
+            categorical_covariates, "categorical_covariates", allow_empty=True
+        )
+        if set(self.categorical_covariates) - set(self.covariates):
+            raise ValueError("categorical_covariates must be declared covariates.")
         self.batch_effects = _names(batch_effects, "batch_effects", allow_empty=True)
         if set(self.covariates) & set(self.batch_effects):
             raise ValueError("Covariates and batch effects must not overlap.")
@@ -451,6 +461,11 @@ class NormativeModel:
             output_scaler=self.output_scaler,
             evaluate=self.evaluate,
         )
+        if self.categorical_covariates:
+            summary["categorical_levels"] = {
+                name: sorted(frame.loc[train_ids, name].astype(float).unique().tolist())
+                for name in self.categorical_covariates
+            }
         fit_provenance = _FitProvenance(
             provenance,
             test_provenance,
@@ -562,6 +577,7 @@ class NormativeModel:
         self._provenance = provenance
         self._training_runtime = training_runtime
         self._fit_contract = json.dumps(summary, sort_keys=True, allow_nan=False)
+        self.categorical_covariates = tuple(summary.get("categorical_levels", {}))
         self._units = plan.units
         self._fit_provenance = plan.provenance
         return NormativeResults(
@@ -594,11 +610,13 @@ class NormativeModel:
         evaluate=False,
         save_models=False,
         save_plots=False,
+        categorical_levels=None,
     ):
         """One construction boundary for loaded and newly adapted native models."""
         model = object.__new__(cls)
         model.estimator = copy.deepcopy(backend.template_regression_model)
         model.covariates = tuple(backend.covariates)
+        model.categorical_covariates = tuple(categorical_levels or {})
         model.batch_effects = tuple(backend.unique_batch_effects)
         model.output_dir, model.name = output_dir, name
         model.participant_id = participant_id
@@ -616,6 +634,7 @@ class NormativeModel:
         model._fit_contract = json.dumps(
             dict(
                 participant_id=participant_id,
+                categorical_levels=categorical_levels or {},
                 covariates=list(model.covariates),
                 batch_effects=list(model.batch_effects),
                 responses=list(backend.response_vars),
@@ -634,7 +653,11 @@ class NormativeModel:
         )
         return model
 
-    def _validate_fitted_contract(self):
+    @property
+    def _categorical_levels(self):
+        return json.loads(self._fit_contract).get("categorical_levels", {})
+
+    def _validate_fitted_contract(self, *, allow_dummy_batch=False):
         contract = json.loads(self._fit_contract)
         backend = self._backend
         if (
@@ -643,7 +666,15 @@ class NormativeModel:
             or list(self.batch_effects) != contract["batch_effects"]
             or list(backend.covariates) != contract["covariates"]
             or list(backend.response_vars) != contract["responses"]
-            or list(backend.unique_batch_effects) != contract["batch_effects"]
+            or (
+                list(backend.unique_batch_effects) != contract["batch_effects"]
+                and not (
+                    allow_dummy_batch
+                    and not contract["batch_effects"]
+                    and list(backend.unique_batch_effects) == ["dummy_batch_effect"]
+                    and len(backend.unique_batch_effects["dummy_batch_effect"]) == 1
+                )
+            )
             or backend.inscaler != contract["input_scaler"]
             or backend.outscaler != contract["output_scaler"]
             or self.input_scaler != contract["input_scaler"]
@@ -677,14 +708,85 @@ class NormativeModel:
             return ()
         operation = json.loads(self._lineage_json)["operation"]
         if operation == "transfer":
-            return ("predict",)
+            return ("predict", "simulate")
         try:
             validate_adaptation_state(self._backend)
         except SharingError:
-            return ("predict",)
+            return ("predict", "simulate")
         return model_capabilities(
             "hbr-native", operation, has_batches=bool(self.batch_effects)
         )
+
+    @property
+    def response_table(self):
+        """Fitted responses in model order with available spatial annotations."""
+        from ._simulation import response_table
+
+        return response_table(self)
+
+    def select_responses(self, *, feature=None, channels=None, regions=None):
+        """Select fitted response names by exact feature, channel or region."""
+        from ._simulation import select
+
+        return select(self, feature, channels, regions)
+
+    @property
+    def simulation_inputs(self):
+        """Fitted numeric ranges, categorical levels and batch labels."""
+        from ._simulation import require_model
+
+        require_model(self)
+        return copy.deepcopy(
+            dict(
+                covariates=self._backend.covariate_ranges,
+                categorical_levels=self._categorical_levels,
+                batch_effects={
+                    key: self._backend.unique_batch_effects[key]
+                    for key in self.batch_effects
+                },
+            )
+        )
+
+    @model_operation("Simulation")
+    def simulate(
+        self,
+        design=None,
+        *,
+        n=None,
+        covariates=None,
+        batch_effects=None,
+        groups=None,
+        responses=None,
+        random_state=None,
+        verbosity="normal",
+    ):
+        """Draw synthetic IDPs in original units and return a pandas DataFrame.
+
+        Supply a design DataFrame or a total n and optional input settings.
+        A tuple specifies a uniform interval and a list specifies discrete values.
+        Groups each specify n and may override shared settings. Each IDP uses an
+        independent response draw conditional on the same generated design.
+        """
+        from . import _simulation
+        from ._modeling import _subset_backend
+
+        frame, names, seed = _simulation.prepare(
+            self,
+            design,
+            n=n,
+            covariates=covariates,
+            batch_effects=batch_effects,
+            groups=groups,
+            responses=responses,
+            random_state=random_state,
+        )
+        backend = _subset_backend(self._backend, names)
+        values = _simulation.draw(
+            backend, _simulation.native_design(frame, backend, names), seed, verbosity
+        )
+        result = pd.concat([frame, values], axis=1)
+        result.attrs = _simulation.metadata(self, names, seed)
+        return result
 
     @model_operation("Transfer")
     def transfer(self, data, *, output_dir, verbosity="normal"):

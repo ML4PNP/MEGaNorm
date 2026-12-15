@@ -12,6 +12,7 @@ invalid parent references. It also produces consistent JSON bytes for later hash
 from __future__ import annotations
 
 import json
+import math
 import re
 import unicodedata
 from pathlib import Path
@@ -72,14 +73,18 @@ def _label(value: str) -> str:
 
 Label = Annotated[str, Field(min_length=1, max_length=128), AfterValidator(_label)]
 Text = Annotated[str, Field(min_length=1, max_length=4096)]
-Capability = Literal["predict", "transfer", "extend"]
+Capability = Literal["predict", "transfer", "extend", "simulate"]
 
 
 def model_capabilities(profile, operation, *, has_batches=True):
-    """Audited operations; transferred HBR models are local prediction endpoints."""
+    """Operations supported for the fitted profile and adaptation history."""
     if profile != "hbr-native" or operation == "transfer":
-        return ("predict",)
-    return ("predict", "transfer", "extend") if has_batches else ("predict", "transfer")
+        return ("predict", "simulate")
+    return (
+        ("predict", "transfer", "extend", "simulate")
+        if has_batches
+        else ("predict", "transfer", "simulate")
+    )
 
 
 class _StrictModel(BaseModel):
@@ -235,10 +240,8 @@ class CovariateSpec(_StrictModel):
             if self.categories is not None:
                 raise ValueError("Continuous covariates cannot declare categories.")
         else:
-            if self.unit is not None or self.categories is None:
-                raise ValueError(
-                    "Categorical covariates require categories and no unit."
-                )
+            if self.categories is None:
+                raise ValueError("Categorical covariates require categories.")
             _categories(self.categories)
         return self
 
@@ -436,11 +439,21 @@ class BundleManifest(_StrictModel):
         _unique([f.name for f in self.responses + self.covariates + self.batch_effects])
         _unique([f.storage_key for f in self.responses])
         _unique([f.path for f in self.files], "duplicate_path")
-        if any(c.kind != "continuous" for c in self.covariates):
-            raise PydanticCustomError(
-                "unsupported_configuration",
-                "Use continuous covariates and categorical batch effects.",
-            )
+        for covariate in self.covariates:
+            if covariate.kind == "categorical":
+                try:
+                    levels = [
+                        float(category.label) for category in covariate.categories
+                    ]
+                    if not all(map(math.isfinite, levels)) or len(set(levels)) != len(
+                        levels
+                    ):
+                        raise ValueError
+                except ValueError:
+                    raise PydanticCustomError(
+                        "unsupported_configuration",
+                        "Categorical covariates require distinct finite numeric labels.",
+                    )
         if self.participant_id in {
             f.name for f in self.responses + self.covariates + self.batch_effects
         }:
@@ -465,7 +478,11 @@ class BundleManifest(_StrictModel):
             self.lineage.operation,
             has_batches=bool(self.batch_effects),
         )
-        if sorted(self.capabilities) != sorted(expected_capabilities):
+        # Bundles exported before simulation was introduced omit this capability.
+        if sorted(self.capabilities) not in (
+            sorted(expected_capabilities),
+            sorted(c for c in expected_capabilities if c != "simulate"),
+        ):
             raise PydanticCustomError(
                 "invalid_capabilities",
                 "Capabilities must match the model profile and operation.",
@@ -562,7 +579,7 @@ _MESSAGES = {
     IssueCode.INVALID_VALUE: "Use the declared field type, format, and permitted values.",
     IssueCode.UNSUPPORTED_SCHEMA: "Use a supported bundle schema version.",
     IssueCode.UNSUPPORTED_ADAPTER: "Use the audited PCNToolkit version, profile, and adapter format.",
-    IssueCode.UNSUPPORTED_CONFIGURATION: "Use supported native definitions and continuous covariates.",
+    IssueCode.UNSUPPORTED_CONFIGURATION: "Use supported native definitions and numeric covariate encodings.",
     IssueCode.DUPLICATE_NAME: "Names must be distinct across roles, case, and Unicode equivalents.",
     IssueCode.DUPLICATE_PATH: "File paths must be distinct across case and Unicode equivalents.",
     IssueCode.UNSAFE_PATH: "Use relative portable paths without reserved components.",
