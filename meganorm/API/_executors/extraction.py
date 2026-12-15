@@ -998,12 +998,64 @@ class DetachedRun:
         """Directory containing the coordinator logs for this run."""
         return Path(_read(self.file("coordinator.json")).get("log_dir", self.directory))
 
+    def _cancellation_counts(self):
+        """Read current participant outcomes when the coordinator stops polling."""
+        state = _read(self.file("inputs.json"))["state"]
+        session = _SlurmRun(
+            None,
+            self.directory,
+            False,
+            generation=self.generation if self.directory.name == "current" else None,
+        )
+        session.restore_revision(state)
+        counts = {
+            cohort["dataset"]["name"]: Counter(not_submitted=len(cohort["records"]))
+            for cohort in state["cohorts"]
+        }
+        pending = {}
+        for key in session.active:
+            job = session.jobs[key]
+            name = job.get("name", "mgn-" + session.tasks[key].parent.name)
+            try:
+                job_id = job["id"] or _lookup(name, job["started"])
+            except CoordinationError:
+                continue
+            pending[key] = {"id": job_id, "name": name}
+        try:
+            live = scheduler._scheduler_states(pending.values())
+        except CoordinationError:
+            live = {}
+        sent = self.file("cancel.sent").is_file()
+        for key, job in session.jobs.items():
+            phase = job["state"]
+            if key in session.active:
+                phase = live.get(pending.get(key, {}).get("id"), "UNKNOWN")
+                if sent and phase in {
+                    "PENDING",
+                    "RUNNING",
+                    "CONFIGURING",
+                    "COMPLETING",
+                }:
+                    phase = "CANCELLING"
+            elif key in session.inherited and job.get("validated"):
+                phase = "REUSED"
+            elif phase == "COMPLETED" and job.get("validated") is False:
+                phase = "INVALID_OUTPUT"
+            counts[key[0]]["not_submitted"] -= 1
+            counts[key[0]][phase.lower()] += 1
+        return counts
+
     def status(self):
         """Return coordinator state, last recorded participant counts and log paths."""
         if self.generation is None and self.location.name == "current":
             return self.snapshot().status()
-        counts = _read(self.file("progress.json"))
         status = self._state()
+        counts = (
+            self._cancellation_counts()
+            if status["state"] == "CANCELLED"
+            or (self.cancel_requested and status["state"] != "COMPLETED")
+            else _read(self.file("progress.json"))
+        )
         job = _read(self.file("coordinator.json"))
         logs = Path(job.get("log_dir", self.directory))
         pattern = (

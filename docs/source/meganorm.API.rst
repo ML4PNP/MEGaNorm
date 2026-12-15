@@ -107,6 +107,10 @@ Use ``run.cancel()`` to stop further submissions and request cancellation of
 the coordinator and its active participant jobs. Completed outputs remain on
 disk. If accounting has yet to confirm an in-flight submission, cancellation
 reports its unique job name. Call ``cancel()`` again after SLURM records it.
+After cancellation, ``status()`` checks outstanding participant jobs against
+SLURM. A job still active after the request is sent appears as Cancelling.
+A confirmed cancellation appears as Cancelled. Missing accounting records
+appear as Unknown. Participants never submitted remain Not Submitted.
 If the coordinator fails, inspect the reported state and coordinator
 error log. For a recoverable failure, recreate the original pipeline and call
 ``pipeline.rerun()`` to reconcile accepted jobs and recover eligible work.

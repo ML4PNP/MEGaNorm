@@ -756,7 +756,27 @@ def test_detached_cancel_during_acceptance_and_interrupt_collect(
     assert len(scheduler.jobs) == 1
     assert other.status()["state"] == "PENDING"
     run.cancel()
-    assert run.status()["state"] == "CANCELLED"
+    scheduler.hide_once = False
+    reopened = SlurmExecutor.open_run(pipe.output_dir)
+    status = reopened.status()
+    assert status["state"] == "CANCELLED"
+    # The job finished just before scancel. Its confirmed outcome wins.
+    key = json.loads(scheduler.jobs["1"][1].read_text())["record"]["dataset"]
+    assert status["datasets"][key]["completed"] == 1
+    assert status._table().loc["Total", "Not Submitted"] == 3
+    _, task, argv = scheduler.jobs["1"]
+    for phase, column in (
+        ("RUNNING", "Cancelling"),
+        ("CANCELLED", "Cancelled"),
+        ("FAILED", "Failed"),
+    ):
+        scheduler.jobs["1"] = (phase, task, argv)
+        table = reopened.status()._table()
+        assert table.loc[key, column] == 1
+        assert table.loc["Total", "Total"] == 4
+        assert table.loc["Total", "Running"] == table.loc["Total", "Pending"] == 0
+    scheduler.hide_once = True
+    assert reopened.status()._table().loc[key, "Unknown"] == 1
 
 
 def test_detached_lost_ack_and_dead_coordinator(setup_run, monkeypatch):
@@ -825,6 +845,7 @@ def test_status_display_and_log_locations(setup_run, monkeypatch):
     scheduler, cohorts, pipe = setup_run
     requests = []
     from meganorm.API import pipeline
+
     extract = pipeline.process_participant
 
     def worker_with_products(info, **kwargs):
