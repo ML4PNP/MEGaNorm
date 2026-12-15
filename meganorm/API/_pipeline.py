@@ -330,9 +330,11 @@ def _collect_cohorts(pipeline, datasets, manifests, snapshot, root, executor, is
         pipeline._last_report = (processing, summary, manifest, paths.copy(), root)
         return processing, summary, manifest
 
+    named = not is_erp and getattr(executor, "named_outputs", executor is None)
+    if named:
+        pipeline._prepare_named_outputs(datasets, executor)
     queue_cohorts(executor, manifests, paths["config"])
     for position, dataset in enumerate(datasets):
-        named = not is_erp and getattr(executor, "named_outputs", executor is None)
         runner = Pipeline(
             config=config.model_copy(deep=True),
             output_dir=(

@@ -124,7 +124,11 @@ the pipeline raises. Incompatible feature schemas always raise.
 
 For new local and SLURM resting-state runs, each dataset has a directory
 under ``Features/``. Its ``participants/`` directory holds one feature CSV per
-participant. Requested figures and saved data appear under ``plots/`` and
+participant. All dataset directories are created after preflight. On SLURM,
+the coordinator validates and publishes each completed participant on its
+next scheduler poll. A later cohort can therefore have visible CSVs while
+the first cohort is still running. Collection preserves the input dataset
+order and each dataset's manifest order. Requested figures and saved data appear under ``plots/`` and
 ``derivatives/``. The combined manifest, processing table, configuration and
 summary are at the extraction run root. Look up a participant in
 ``processing.csv`` for the published feature and log paths. Participant logs

@@ -68,6 +68,9 @@ class _SlurmRun(Executor):
     def __init__(
         self, resources, directory, recovering, *, log_dir=None, generation=None
     ):
+        self.ready = {}
+        self.published_schema = None
+        self.publish_completed = None
         self.named_outputs = False
         self.generation = generation
         self.log_dir = log_dir
@@ -351,6 +354,8 @@ class _SlurmRun(Executor):
                         continue
                     self.save(key, state=state)
                     self.active.discard(key)
+                    if state == "COMPLETED" and self.publish_completed is not None:
+                        self.publish_completed(key)
         if self.progress_observer is not None:
             self.progress_observer.flush()
         return seen

@@ -519,6 +519,95 @@ class Pipeline:
         ):
             return self._extract_rest(datasets, manifest, executor, counts, snapshot)
 
+    def _participant_result(self, info, attempt, temp, backend, named, feature_names):
+        """Validate one participant and atomically expose products from an isolated attempt."""
+        from ._executors.checkpoint import CoordinationError
+        from ._executors.scheduler import _SlurmRun
+
+        participant = info["participant_id"]
+        path = temp / f"{participant}.csv"
+        if attempt is not None:
+            from ._executors.worker import read_attempt, publish_attempt
+
+            path = read_attempt(attempt, info)
+        header = pd.read_csv(path, nrows=0)
+        id_column = header.columns[0]
+        frame = pd.read_csv(path, dtype={id_column: str}).set_index(id_column)
+        if (
+            len(frame) != 1
+            or str(frame.index[0]) != participant
+            or not frame.columns.is_unique
+        ):
+            raise ValueError(
+                f"Invalid feature table for {participant}; expected one correctly indexed row."
+            )
+        names = tuple(c for c in frame if c not in _METADATA and "__" in c)
+        if not names:
+            raise _FeatureSchemaError(f"No extracted features for {participant}.")
+        if feature_names is not None and names != feature_names:
+            raise _FeatureSchemaError(
+                f"Inconsistent extracted feature columns for {participant}."
+            )
+        if self._contract is not None:
+            self._contract.validate_features(frame, names)
+        if attempt is not None:
+            try:
+                if isinstance(backend, _SlurmRun) and backend.generation:
+                    publish_attempt(
+                        attempt,
+                        path,
+                        temp,
+                        named=named,
+                        registry=backend.publication_registry(info),
+                        features_root=backend.directory.parent.parent / "Features",
+                    )
+                else:
+                    publish_attempt(attempt, path, temp, named=named)
+            except OSError as error:
+                if isinstance(backend, _SlurmRun):
+                    raise CoordinationError(
+                        f"Could not publish attempt {attempt}; rerun to finish publication."
+                    ) from error
+                raise
+        return frame, names
+
+    def _prepare_named_outputs(self, datasets, executor):
+        """Create cohort directories and connect SLURM completion to publication."""
+        from ._executors.scheduler import _SlurmRun
+
+        root = self.output_dir / "Features"
+        for dataset in datasets:
+            (participant_dir(root, (dataset.name,)) / "participants").mkdir(
+                parents=True, exist_ok=True
+            )
+        if not isinstance(executor, _SlurmRun):
+            return
+
+        def publish(key):
+            dataset, participant = key
+            info = {"dataset": dataset, "participant_id": participant}
+            temp = participant_dir(root, (dataset,)) / "participants"
+            try:
+                result = self._participant_result(
+                    info,
+                    executor.tasks[key],
+                    temp,
+                    executor,
+                    True,
+                    executor.published_schema,
+                )
+            except (OSError, ValueError, KeyError, WorkerFailure):
+                # Ordered collection records participant failures using the run's on_error policy.
+                return
+            executor.ready[key] = result
+            executor.published_schema = result[1]
+            executor.outcome(info, True)
+
+        executor.publish_completed = publish
+        for key, job in executor.jobs.items():
+            if job["state"] == "COMPLETED" and not executor.needs_submission(key):
+                publish(key)
+
     def _extract_rest(self, datasets, manifest, executor, counts, snapshot):
         if not self._cohort_child:
             self._prepare_outputs(datasets, manifest, executor)
@@ -526,6 +615,8 @@ class Pipeline:
         named = getattr(executor, "named_outputs", executor is None)
         feature_dir = root / "Features"
         if named:
+            if not self._cohort_child:
+                self._prepare_named_outputs(datasets, executor)
             feature_dir = participant_dir(feature_dir, (datasets[0].name,))
         temp = feature_dir / ("participants" if named else "temp")
         temp.mkdir(parents=True, exist_ok=True)
@@ -628,63 +719,27 @@ class Pipeline:
                                 len(manifest),
                             )
                         attempt = result_for(info)
-                        if attempt is not None:
-                            from ._executors.worker import read_attempt, publish_attempt
-
-                            path = read_attempt(attempt, info)
-                        header = pd.read_csv(path, nrows=0)
-                        id_column = header.columns[0]
-                        frame = pd.read_csv(path, dtype={id_column: str}).set_index(
-                            id_column
+                        ready = (
+                            backend.ready.pop((info["dataset"], participant), None)
+                            if isinstance(backend, _SlurmRun)
+                            else None
                         )
-                        if (
-                            len(frame) != 1
-                            or str(frame.index[0]) != participant
-                            or not frame.columns.is_unique
-                        ):
-                            raise ValueError(
-                                f"Invalid feature table for {participant}; expected one correctly indexed row."
+                        if ready is None:
+                            expected = (
+                                backend.published_schema
+                                if isinstance(backend, _SlurmRun)
+                                and backend.published_schema is not None
+                                else feature_names
                             )
-                        names = tuple(
-                            c for c in frame if c not in _METADATA and "__" in c
-                        )
-                        if not names:
-                            raise _FeatureSchemaError(
-                                f"No extracted features for {participant}."
+                            frame, names = self._participant_result(
+                                info, attempt, temp, backend, named, expected
                             )
-                        if feature_names is not None and names != feature_names:
-                            raise _FeatureSchemaError(
-                                f"Inconsistent extracted feature columns for {participant}."
-                            )
-                        if self._contract is not None:
-                            self._contract.validate_features(frame, names)
-                        if attempt is not None:
-                            try:
-                                if (
-                                    isinstance(backend, _SlurmRun)
-                                    and backend.generation
-                                ):
-                                    publish_attempt(
-                                        attempt,
-                                        path,
-                                        temp,
-                                        named=named,
-                                        registry=backend.publication_registry(info),
-                                        features_root=backend.directory.parent.parent
-                                        / "Features",
-                                    )
-                                else:
-                                    publish_attempt(attempt, path, temp, named=named)
-                            except OSError as error:
-                                if isinstance(backend, _SlurmRun):
-                                    raise CoordinationError(
-                                        f"Could not publish attempt {attempt}; rerun to finish publication."
-                                    ) from error
-                                raise
+                        else:
+                            frame, names = ready
                         feature_names = names
                         row["status"] = "success"
                         successful[participant] = frame.assign(subject=participant)
-                        if isinstance(backend, _SlurmRun):
+                        if ready is None and isinstance(backend, _SlurmRun):
                             backend.outcome(info, True)
                     except Exception as error:
                         if named and executor is None:

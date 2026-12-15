@@ -1640,3 +1640,83 @@ def test_concurrent_repair_requests_share_handoff(partial_reference_run, monkeyp
         assert first.result(timeout=10) == second.result(timeout=10) == run
     assert len(requests) == 2
     assert len(finish(run, [("Aston1", "000"), ("Aston1", "001")]).data) == 6
+
+
+@pytest.mark.parametrize(
+    "detached,dataset_wise", [(False, False), (True, False), (True, True)]
+)
+def test_publish_finished_participant_while_first_job_is_running(
+    setup_run, monkeypatch, detached, dataset_wise
+):
+    from meganorm.API._executors.extraction import coordinate
+
+    scheduler, cohorts, pipe = setup_run
+    root = pipe.output_dir / "Features"
+    first = root / "one/participants/000.csv"
+    later = root / (
+        "one/participants/001.csv" if dataset_wise else "two/participants/000.csv"
+    )
+    checked = False
+    reported_completion = False
+    scheduler.running.add("1")
+    scheduler.hide_once = False
+
+    def cluster(argv, **kwargs):
+        nonlocal checked, reported_completion
+        if argv[0] == "sbatch":
+            if "meganorm.API._executors.extraction" in kwargs["input"]:
+                return SimpleNamespace(returncode=0, stdout="9001", stderr="")
+            assert all((root / d.name / "participants").is_dir() for d in cohorts)
+        if argv[0] == "sacct" and "1" in argv[argv.index("--jobs") + 1].split(","):
+            if reported_completion:
+                assert not first.exists()
+                csv = pd.read_csv(later, dtype=str)
+                assert csv.iloc[:, 0].tolist() == [later.stem]
+                if dataset_wise:
+                    assert len(scheduler.jobs) == 2
+                    assert not list((root / "two/participants").iterdir())
+                assert FEATURE in csv
+                checked = True
+                scheduler.running.remove("1")
+            reported_completion = True
+        return scheduler.command(argv, **kwargs)
+
+    monkeypatch.setattr(executors, "_command", cluster)
+    executor = SlurmExecutor(dataset_wise=dataset_wise)
+    if detached:
+        run = executor.submit(pipe, cohorts)
+        coordinate(run.directory)
+        result = SlurmExecutor.open_run(pipe.output_dir).collect()
+    else:
+        result = pipe.run(cohorts, executor=executor)
+    assert checked
+    expected = ["one::000", "one::001", "two::000", "two::001"]
+    assert result.data.index.tolist() == result.processing.index.tolist() == expected
+    assert result.manifest.participant_id.tolist() == expected
+
+
+def test_interrupted_publication_keeps_only_validated_features(setup_run, monkeypatch):
+    from meganorm.API import pipeline
+
+    scheduler, cohorts, pipe = setup_run
+    extract = pipeline.process_participant
+
+    def worker_with_invalid_result(info, **kwargs):
+        extract(info, **kwargs)
+        if (info["dataset"], info["participant_id"]) == ("two", "001"):
+            pd.DataFrame({FEATURE: [1.0]}, index=["wrong"]).to_csv(
+                kwargs["temp_dir"] / "001.csv"
+            )
+
+    def interrupt(_):
+        raise KeyboardInterrupt
+
+    scheduler.running.add("1")
+    scheduler.hide_once = False
+    monkeypatch.setattr(pipeline, "process_participant", worker_with_invalid_result)
+    monkeypatch.setattr(executors.clock, "sleep", interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        pipe.run(cohorts, executor=SlurmExecutor())
+    published = pipe.output_dir / "Features/two/participants"
+    assert sorted(p.name for p in published.iterdir()) == ["000.csv"]
+    assert scheduler.jobs["1"][0] == "CANCELLED"
