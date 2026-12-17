@@ -33,6 +33,7 @@ def test_processing_passes_all_auxiliary_inputs_to_real_parser(tmp_path, monkeyp
         temp_dir=tmp_path / "temp",
     )
     args = parsed[0]
+    assert args.defer_demographics
     assert (
         args.subject == "001" and args.device_type == "MEGIN" and args.line_freq == "50"
     )

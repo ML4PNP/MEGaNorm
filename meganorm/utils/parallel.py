@@ -13,7 +13,6 @@ import meganorm.src.mainParallel
 from meganorm.utils.erp import require_rest_runner
 from meganorm.utils.IO import set_path, merge_datasets_with_glob
 from meganorm.utils.IO import Config
-from meganorm.utils.IO import merge_fidp_demo
 from meganorm.src.normative_modeling import anova_group_level_effect
 from meganorm.utils.IO import check_demographic_format, load_demographic_file
 
@@ -137,6 +136,7 @@ def sbatchfile(
     sbatch_input_13 = 'annotation_path="${13}"\n'
     sbatch_input_14 = 'layout_path="${14}"\n'
     sbatch_input_15 = 'demographic_path="${15}"\n'
+    sbatch_input_16 = 'montage_path="${16}"\n'
 
     command = (
         "srun --cpus-per-task="
@@ -157,6 +157,7 @@ def sbatchfile(
     command += ' --annotation_path "$annotation_path"'
     command += ' --layout_path "$layout_path"'
     command += ' --demographic_path "$demographic_path"'
+    command += ' --montage_path "$montage_path"'
 
     bash_environment = [
         sbatch_init
@@ -187,6 +188,7 @@ def sbatchfile(
     bash_environment[0] += sbatch_input_13
     bash_environment[0] += sbatch_input_14
     bash_environment[0] += sbatch_input_15
+    bash_environment[0] += sbatch_input_16
 
     bash_environment[0] += command
 
@@ -298,6 +300,7 @@ def submit_jobs(
         annotation_path = subjects[subject].get("annotation_path")
         layout_path = subjects[subject].get("layout_path")
         demographic_path = subjects[subject].get("demographic_path")
+        montage_path = subjects[subject].get("montage_path")
 
         command = [
             "sbatch",
@@ -321,6 +324,7 @@ def submit_jobs(
             annotation_path,
             layout_path,
             demographic_path,
+            montage_path,
         ):
             add_argument(command, value)
 
@@ -528,6 +532,7 @@ def collect_results(
     file_name="features",
     clean=True,
     append=True,
+    include_dataset_metadata=True,
 ):
     """
     Collect per-subject result files and merge them into a single CSV.
@@ -535,7 +540,9 @@ def collect_results(
     If ``append`` is True and an existing ``file_name``.csv is present in
     ``target_dir``, the newly extracted subjects are added to it. Subjects
     present in both the existing file and the new results are updated with
-    the new values (new rows win).
+    the new values (new rows win). For run names
+    ('<subject>_RunXX_<eyes>_<number>'), the random number is ignored when
+    matching, so a relaunch replaces the earlier row of the same recording.
 
     Parameters
     ----------
@@ -552,6 +559,8 @@ def collect_results(
     append : bool, optional
         Merge into an existing output file instead of overwriting it.
         Default True.
+    include_dataset_metadata : bool, optional
+        Add dataset and site labels unless the caller joins metadata separately.
     """
     if not os.path.isdir(target_dir):
         os.makedirs(target_dir)
@@ -561,7 +570,7 @@ def collect_results(
     def read_features(path):
         # Read the identifier as a column first: pandas can infer a numeric
         # index from an unnamed CSV column even when dtype={0: str} is given.
-        df = pd.read_csv(path, dtype={0: str, "subject": str})
+        df = pd.read_csv(path, dtype={0: str, "subject": str, "participant_id": str})
         index_name = df.columns[0]
         df = df.set_index(index_name)
         if index_name.startswith("Unnamed:"):
@@ -576,6 +585,9 @@ def collect_results(
             continue
         # tag each row with its subject so we can dedup on rerun
         df["subject"] = subject
+        if include_dataset_metadata:
+            df["dataset_name"] = subjects[subject].get("dataset_name")
+            df["site"] = subjects[subject].get("site")
         new_features.append(df)
 
     if not new_features:
@@ -593,8 +605,14 @@ def collect_results(
             # older file without the tag; treat its index as the subject id
             existing["subject"] = existing.index
         combined = pd.concat([existing, features])
+        # Run names end in a random number that changes per launch. Ignore it
+        # when deduplicating, so participant + run + eye condition identify a
+        # recording. Plain subject IDs (single-session mode) are left as is.
+        recording_id = combined["subject"].astype(str).str.replace(
+            r"(_Run\d{2,}_[A-Za-z0-9]+)_\d{6}$", r"\1", regex=True
+        )
         # new rows come last, so keep="last" lets reruns overwrite old values
-        combined = combined.drop_duplicates(subset="subject", keep="last")
+        combined = combined[~recording_id.duplicated(keep="last")]
     else:
         combined = features
 
@@ -675,7 +693,9 @@ def auto_parallel_feature_extraction(
     features_dir = os.path.join(project_dir, "Features")
     conf = meganorm.utils.IO.Config.load(path=config_file_path)
     require_rest_runner(conf)
-    subjects = merge_datasets_with_glob(datasets)
+    subjects = merge_datasets_with_glob(
+        datasets, process_all_sessions=conf.process_all_sessions
+    )
 
     from meganorm.src.source_localization import produce_aparc_a2009s_aseg
 
@@ -721,17 +741,23 @@ def auto_parallel_feature_extraction(
     missing_meg_participants = []
     subjects_temp = subjects.copy()
 
-    for subj, meta in subjects.items():
+    for key, meta in subjects.items():
+        # Anatomy QC and subject selection refer to the participant, not the run.
+        participant_id = meta["participant_id"]
 
         if not meta["rest_record"]:
-            missing_meg_participants.append(subj)
-            subjects_temp.pop(subj)
+            missing_meg_participants.append(key)
+            subjects_temp.pop(key)
             continue
-        if apply_mri_qc and subj not in all_qc_passed_samples:
-            subjects_temp.pop(subj)
+        if apply_mri_qc and participant_id not in all_qc_passed_samples:
+            subjects_temp.pop(key)
             continue
-        if which_subjects and subj not in which_subjects:
-            subjects_temp.pop(subj)
+        if (
+            which_subjects
+            and participant_id not in which_subjects
+            and key not in which_subjects
+        ):
+            subjects_temp.pop(key)
             continue
 
     subjects = subjects_temp.copy()
@@ -799,25 +825,15 @@ def auto_parallel_feature_extraction(
             clean=False,
         )
 
-    # Merge demographic data and extracted f-IDPS
+    # Demographics are already in each run's CSV (added by mainParallel), and
+    # site is added by collect_results, so only the group-effect check remains.
     if combine_features_and_demographics:
-        demographic_paths = [
-            values.get("demographic_path")
-            or os.path.join(values["base_dir"], "participants_bids.tsv")
-            for values in datasets.values()
-        ]
-        dataset_names = list(datasets.keys())
-        df = merge_fidp_demo(
-            demographic_paths=demographic_paths,
-            features_dir=features_dir,
-            dataset_names=dataset_names,
-            drop_columns=None,
+        df = pd.read_csv(
+            os.path.join(features_dir, "all_features.csv"), index_col=0, dtype={0: str}
         )
-        df.to_csv(os.path.join(features_dir, "all_features.csv"))
-
         for batch_effect in ["site", "sex"]:
             anova_group_level_effect(
-                df,
+                df.dropna(subset=[batch_effect]),
                 batch_effect,
                 save_tag="raw",
                 save_output_path=os.path.join(

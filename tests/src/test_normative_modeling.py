@@ -66,24 +66,9 @@ def test_prepare_nm_data_supports_released_pcntoolkit_defaults():
 
 @pytest.mark.integration
 @pytest.mark.parametrize("strategy", ["mean", "median"])
-def test_prepare_nm_data_imputation_uses_only_training_donors(monkeypatch, strategy):
-    from pcntoolkit import NormData
+def test_prepare_nm_data_imputation_uses_only_training_donors(strategy):
     from sklearn.model_selection import train_test_split
 
-    # Ignore the unsupported legacy outlier keywords so the regression isolates
-    # imputation leakage while retaining the real PCNtoolkit dataset and split.
-    class ReleasedBoundary:
-        @staticmethod
-        def from_dataframe(**kwargs):
-            for key in (
-                "remove_outliers_approach",
-                "remove_outliers_group_by",
-                "iqr_factor",
-            ):
-                kwargs.pop(key, None)
-            return NormData.from_dataframe(**kwargs)
-
-    monkeypatch.setattr(nm, "NormData", ReleasedBoundary)
     train_idx, test_idx = train_test_split(
         np.arange(12), test_size=0.5, random_state=42, stratify=np.zeros(12)
     )
@@ -160,37 +145,14 @@ def test_prepare_nm_data_forwards_extended_pcntoolkit_outlier_options(
 ):
     from pcntoolkit import NormData
 
-    # This adapter verifies forwarding only; numerical behavior is tested below.
+    # Verify the translated options and run the actual PCNtoolkit 1.4 filter.
     class ExtendedBoundary:
         @staticmethod
-        def from_dataframe(
-            *,
-            remove_outliers_approach="z-score",
-            remove_outliers_group_by=None,
-            iqr_factor=1.5,
-            **kwargs,
-        ):
-            if remove_outliers_group_by:
-                missing = [
-                    column
-                    for column in remove_outliers_group_by
-                    if column not in kwargs["dataframe"].columns
-                ]
-                if missing:
-                    raise ValueError(f"Outlier grouping columns not found: {missing}")
-                declared = set(
-                    kwargs["covariates"]
-                    + kwargs["batch_effects"]
-                    + kwargs["response_vars"]
-                )
-                assert set(remove_outliers_group_by) <= declared
-            if remove_outliers_approach not in {"iqr", "z-score"}:
-                raise ValueError("Outlier approach must be 'iqr' or 'z-score'.")
-            assert remove_outliers_group_by == native_groups
-            assert remove_outliers_approach == native_approach
-            assert iqr_factor == 1.5
+        def from_dataframe(**kwargs):
             assert kwargs["remove_outliers"] is True
-            kwargs["remove_outliers"] = False
+            assert kwargs["remove_outliers_group_by"] == native_groups
+            assert kwargs["remove_outliers_approach"] == native_approach
+            assert kwargs["iqr_factor"] == 1.5
             return NormData.from_dataframe(**kwargs)
 
     monkeypatch.setattr(nm, "NormData", ExtendedBoundary)
@@ -217,8 +179,8 @@ def test_prepare_nm_data_forwards_extended_pcntoolkit_outlier_options(
         iqr_factor=1.5,
     )
 
-    assert data.subject_ids.values.tolist() == [f"s{i}" for i in range(12)]
-    np.testing.assert_array_equal(data.Y.values[:, 0], frame["roi"])
+    assert data.subject_ids.values.tolist() == [f"s{i}" for i in range(11)]
+    np.testing.assert_array_equal(data.Y.values[:, 0], np.arange(11))
 
 
 @pytest.mark.integration
@@ -597,32 +559,26 @@ def test_prepare_nm_data_rejects_unknown_missing_value_method(recording_norm_dat
 def test_prepare_nm_data_converts_percentage_split_and_forwards_random_state(
     recording_norm_data,
 ):
+    from sklearn.model_selection import train_test_split
+
+    subjects = np.arange(10)
+    sites = np.repeat(["A", "B"], 5)
     data = pd.DataFrame(
         {
-            "subject": ["s1", "s2"],
-            "age": [10.0, 11.0],
-            "site": ["A", "B"],
-            "roi": [1.0, 2.0],
+            "subject": np.repeat(subjects, 2),
+            "age": np.arange(20) + 10,
+            "site": np.repeat(sites, 2),
+            "roi": np.arange(20, dtype=float),
         }
     )
-
     train, test = nm.prepare_nm_data(
-        data,
-        response_vars=["roi"],
-        covariate_list=["age"],
-        batch_effect_list=["site"],
-        subject_id_col_name="subject",
-        train_split_size=60,
-        random_state=7,
+        data, ["roi"], ["age"], ["site"], "subject", train_split_size=60, random_state=7
     )
-
-    created = recording_norm_data.calls[-1]
-    assert (train, test) == ("train-data", "test-data")
-    assert created.split_call == {
-        "splits": pytest.approx((0.6, 0.4)),
-        "split_names": ["train", "test"],
-        "random_state": 7,
-    }
+    expected = train_test_split(subjects, test_size=0.4, random_state=7, stratify=sites)
+    for result, ids, name in zip((train, test), expected, ("train", "test")):
+        options = result.from_dataframe_kwargs
+        assert options["name"] == name
+        assert sorted(options["dataframe"]["subject"]) == sorted(np.repeat(ids, 2))
 
 
 @pytest.mark.unit

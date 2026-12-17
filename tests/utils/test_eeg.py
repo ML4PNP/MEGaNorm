@@ -1,4 +1,4 @@
-"""Metadata behavior contracts for legacy REST and strict ERP policies."""
+"""Metadata behavior contracts for resting-state EEG and ERP policies."""
 
 from meganorm.utils.eeg import make_standard_1020_montage
 import mne
@@ -28,6 +28,12 @@ def sidecars(tmp_path, text=None):
     return str(path)
 
 
+def custom_montage(tmp_path):
+    path = tmp_path / "custom.tsv"
+    path.write_text("name\tx\ty\tz\nCz\t0\t0\t0.1\nPz\t0\t-0.05\t0.08\n")
+    return path
+
+
 def test_rest_types_ignore_bad_status_and_preserve_signal(tmp_path):
     path = sidecars(
         tmp_path, "name\ttype\tstatus\nCz\tEEG\tbad\nPz\tEEG\tgood\nEOG\tEOG\tgood\n"
@@ -36,7 +42,7 @@ def test_rest_types_ignore_bad_status_and_preserve_signal(tmp_path):
     original = raw.copy()
     raw.info["bads"] = ["Pz"]
     with pytest.warns(RuntimeWarning, match="unit for channel.*EOG.*NA to V"):
-        assert prepare_eeg_data(raw, path) is raw
+        assert prepare_eeg_data(raw, path, custom_montage(tmp_path)) is raw
     assert raw.get_channel_types() == ["eeg", "eeg", "eog"]
     assert raw.info["bads"] == ["Pz"]
     np.testing.assert_array_equal(raw.get_data(), original.get_data())
@@ -47,7 +53,7 @@ def test_rest_types_ignore_bad_status_and_preserve_signal(tmp_path):
 def test_rest_duplicate_names_use_last_type(tmp_path):
     path = sidecars(tmp_path, "name\ttype\nEOG\tMISC\nEOG\tEOG\n")
     with pytest.warns(RuntimeWarning, match="unit for channel.*EOG.*NA to V"):
-        raw = prepare_eeg_data(raw_eeg(), path)
+        raw = prepare_eeg_data(raw_eeg(), path, custom_montage(tmp_path))
     assert raw.get_channel_types()[-1] == "eog"
 
 
@@ -68,23 +74,59 @@ def test_rest_bad_channel_table_errors_propagate(tmp_path, table):
         prepare_eeg_data(raw_eeg(), sidecars(tmp_path, table))
 
 
-@pytest.mark.parametrize("content", [None, "wrong\n1\n", "Channel,X,Y,Z\nCz,0,0,0.1\n"])
-def test_rest_missing_invalid_or_incomplete_montage_warns(tmp_path, content, caplog):
-    if content is not None:
-        (tmp_path / "cap_montage.csv").write_text(content)
+def test_rest_requires_montage_while_erp_accepts_csv(tmp_path):
+    from meganorm.utils.erp import erp_metadata_paths, prepare_erp_montage
+
+    path = sidecars(tmp_path)
+    with pytest.raises(FileNotFoundError, match="CapTrak"):
+        prepare_eeg_data(raw_eeg(), path)
+    csv = tmp_path / "sub-01_task-rest_montage.csv"
+    csv.write_text("Channel,X,Y,Z\nCz,0,0,0.1\nPz,0,-0.05,0.08\n")
+    with pytest.raises(FileNotFoundError, match="CapTrak"):
+        prepare_eeg_data(raw_eeg(), path)
     raw = raw_eeg()
-    before = raw.get_data().copy()
-    assert prepare_eeg_data(raw, sidecars(tmp_path)) is raw
-    assert "Could not set EEG montage" in caplog.text
-    np.testing.assert_array_equal(raw.get_data(), before)
+    qc = prepare_erp_montage(raw, erp_metadata_paths(path))
+    assert qc["source"] == "sidecar"
+    np.testing.assert_allclose(raw.info["chs"][1]["loc"][:3], [0, -0.05, 0.08])
+
+
+@pytest.mark.parametrize("units,scale", [("m", 1), ("cm", 100), ("mm", 1000)])
+def test_rest_captrak_units_and_custom_priority(tmp_path, units, scale):
+    import json
+
+    path = sidecars(tmp_path)
+    prefix = "sub-01_space-CapTrak"
+    (tmp_path / f"{prefix}_electrodes.tsv").write_text(
+        f"name\tx\ty\tz\nCz\t0\t0\t{0.09 * scale}\nPz\t0\t0\t{0.07 * scale}\n"
+    )
+    (tmp_path / f"{prefix}_coordsystem.json").write_text(
+        json.dumps({"EEGCoordinateSystem": "CapTrak", "EEGCoordinateUnits": units})
+    )
+    auto = prepare_eeg_data(raw_eeg(), path)
+    np.testing.assert_allclose(auto.info["chs"][0]["loc"][:3], [0, 0, 0.09])
+    custom = prepare_eeg_data(raw_eeg(), path, custom_montage(tmp_path))
+    np.testing.assert_allclose(custom.info["chs"][0]["loc"][:3], [0, 0, 0.1])
+
+
+@pytest.mark.parametrize(
+    "content,error",
+    [
+        ("wrong\n1\n", KeyError),
+        ("name\tx\ty\tz\nCz\t0\t0\t0.1\n", ValueError),
+    ],
+)
+def test_rest_invalid_or_incomplete_tsv_raises(tmp_path, content, error):
+    path = custom_montage(tmp_path)
+    path.write_text(content)
+    with pytest.raises(error):
+        prepare_eeg_data(raw_eeg(), sidecars(tmp_path), path)
 
 
 def test_rest_embedded_montage_is_preserved(tmp_path):
     raw = raw_eeg()
     raw.set_montage(make_standard_1020_montage())
     before = raw.get_montage().get_positions()["ch_pos"]
-    (tmp_path / "cap_montage.csv").write_text("invalid")
-    prepare_eeg_data(raw, sidecars(tmp_path))
+    prepare_eeg_data(raw, sidecars(tmp_path), tmp_path / "missing.tsv")
     after = raw.get_montage().get_positions()["ch_pos"]
     for name in before:
         np.testing.assert_array_equal(after[name], before[name])
@@ -99,19 +141,11 @@ def test_rest_uses_first_glob_match_not_recording_specific_priority(
     second = tmp_path / "second.tsv"
     first.write_text("name\ttype\nEOG\tEOG\n")
     second.write_text("name\ttype\nEOG\tMISC\n")
-    montage = tmp_path / "cap.csv"
-    montage.write_text("Channel,X,Y,Z\nCz,0,0,0.1\nPz,0,-0.05,0.08\n")
     monkeypatch.setattr(
-        prep.glob,
-        "glob",
-        lambda pattern, **kw: (
-            [str(first), str(second)]
-            if pattern.endswith("channels.tsv")
-            else [str(montage)]
-        ),
+        prep.glob, "glob", lambda *args, **kw: [str(first), str(second)]
     )
     with pytest.warns(RuntimeWarning, match="unit for channel.*EOG.*NA to V"):
-        raw = prepare_eeg_data(raw_eeg(), sidecars(tmp_path))
+        raw = prepare_eeg_data(raw_eeg(), sidecars(tmp_path), custom_montage(tmp_path))
     assert raw.get_channel_types()[-1] == "eog"
     np.testing.assert_allclose(raw.info["chs"][1]["loc"][:3], [0, -0.05, 0.08])
 

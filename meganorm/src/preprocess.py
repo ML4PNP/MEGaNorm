@@ -1,4 +1,5 @@
 import os
+from pathlib import Path
 import mne
 import json
 import glob
@@ -444,9 +445,20 @@ def apply_auto_ica_pipeline(
     return data, number_of_reduced_ic
 
 
-def prepare_eeg_data(data, path):
+def prepare_eeg_data(data, path, montage_path=None):
     """
-    Prepare EEG data by setting channel types and electrode montage when they are not in the data yet
+    Set EEG channel types and load an electrode montage if needed.
+
+    The function selects the montage in the following order.
+
+    1. Keep the existing montage if the recording already has one.
+    2. Otherwise, load the file specified by ``montage_path`` if provided.
+    3. If no path is provided, look for ``*_space-CapTrak_electrodes.tsv``
+       beside the recording and read the coordinate units from the matching
+       ``*_space-CapTrak_coordsystem.json`` file.
+
+    Resting-state EEG requires a montage. ERP analysis uses its own montage
+    selection and validation rules.
 
     Parameters
     ----------
@@ -454,6 +466,9 @@ def prepare_eeg_data(data, path):
         The raw EEG data.
     path : str
         Path to the EEG recording file.
+    montage_path : str or path-like or None, optional
+        Path to a tab-separated file with columns ``name``, ``x``, ``y``, and
+        ``z``. Coordinates in this user-supplied file must be in meters.
 
     Returns
     -------
@@ -463,11 +478,10 @@ def prepare_eeg_data(data, path):
     from meganorm.utils.eeg import (
         read_channel_table,
         apply_channel_table,
-        read_montage_positions,
         set_head_montage,
     )
 
-    # Preserve the legacy REST discovery and permissive montage policy.
+    # Preserve REST channel-table discovery.
     task = path.split("/")[-1].split("_")[-2]
     base_dir = os.path.dirname(path)
 
@@ -478,32 +492,33 @@ def prepare_eeg_data(data, path):
         channels_df = read_channel_table(channel_files[0], legacy=True)
         apply_channel_table(data, channels_df, strict=False, apply_status=False)
 
-    # Set montage if not already set
-    montage = data.get_montage()
-    if montage is None:
-        try:
-            search_pattern_montage = os.path.join(base_dir, "*_montage.csv")
-            montage_files = glob.glob(search_pattern_montage, recursive=True)
+    if data.get_montage() is not None:
+        return data
 
-            if not montage_files:
-                raise FileNotFoundError("No montage CSV file found!")
+    scale = 1.0
+    if montage_path is not None:
+        montage_file = os.fspath(montage_path)
+    else:
+        montage_file = next(
+            Path(base_dir).glob("*_space-CapTrak_electrodes.tsv"), None
+        )
+        if montage_file is None:
+            raise FileNotFoundError("No BIDS CapTrak electrodes TSV file found!")
 
-            ch_positions = read_montage_positions(montage_files[0], strict=False)
-            set_head_montage(data, ch_positions, allow_missing=False)
+        coordsystem_file = montage_file.with_name(
+            montage_file.name.removesuffix("_electrodes.tsv") + "_coordsystem.json"
+        )
+        with open(coordsystem_file, encoding="utf-8") as stream:
+            units = json.load(stream)["EEGCoordinateUnits"]
+        scale = {"m": 1.0, "cm": 0.01, "mm": 0.001}[units]
 
-            logger.info(
-                "EEG montage set from %s with %d channel positions",
-                montage_files[0],
-                len(ch_positions),
-            )
-
-        except Exception as e:
-            logger.warning(
-                "Could not set EEG montage: %s"
-                " Continuing without a montage. This may raise issues for ICA labeling.",
-                e,
-            )
-
+    table = pd.read_csv(montage_file, sep="\t", dtype={"name": str})
+    coordinates = table[["x", "y", "z"]].to_numpy(dtype=float) * scale
+    positions = dict(zip(table["name"], coordinates))
+    set_head_montage(data, positions, allow_missing=False)
+    logger.info(
+        "EEG montage set from %s with %d channel positions", montage_file, len(positions)
+    )
     return data
 
 

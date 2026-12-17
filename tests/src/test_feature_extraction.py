@@ -8,6 +8,7 @@ import pytest
 from pyrasa.irasa_mne.mne_objs import AperiodicEpochsSpectrum
 
 from meganorm.src.featureExtraction import (
+    EPS,
     SpecParamDecomposer,
     PYRASADecomposer,
     _average_aperiodic,
@@ -51,8 +52,8 @@ def test_band_power_ratio_returns_log_ratio(freqs):
     assert result == pytest.approx(np.log(0.5))
 
 
-def test_abs_canonical_power_returns_nan_for_zero_power(zero_psd, freqs):
-    assert np.isnan(abs_canonical_power(zero_psd, freqs, 8.0, 12.0))
+def test_abs_canonical_power_floors_zero_power(zero_psd, freqs):
+    assert abs_canonical_power(zero_psd, freqs, 8.0, 12.0) == pytest.approx(np.log(EPS))
 
 
 def test_abs_individual_power_returns_nan_for_zero_power(
@@ -66,15 +67,19 @@ def test_abs_individual_power_returns_nan_for_zero_power(
     )
 
 
-def test_band_power_ratio_returns_nan_for_zero_numerator(freqs):
+def test_band_power_ratio_floors_zero_numerator(freqs):
     psd = np.where(freqs <= 4.0, 0.0, 4.0)
-    assert np.isnan(band_power_ratio(psd, freqs, 0.0, 4.0, 5.0, 9.0))
+    assert band_power_ratio(psd, freqs, 0.0, 4.0, 5.0, 9.0) == pytest.approx(
+        np.log(EPS / 16)
+    )
 
 
-def test_band_power_ratio_returns_nan_for_zero_denominator(freqs):
+def test_band_power_ratio_floors_zero_denominator(freqs):
     psd = np.where(freqs <= 4.0, 2.0, 0.0)
 
-    assert np.isnan(band_power_ratio(psd, freqs, 0.0, 4.0, 5.0, 9.0))
+    assert band_power_ratio(psd, freqs, 0.0, 4.0, 5.0, 9.0) == pytest.approx(
+        np.log(8 / EPS)
+    )
 
 
 def test_abs_individual_power_uses_highest_power_peak(

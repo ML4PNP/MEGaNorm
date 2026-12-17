@@ -388,6 +388,7 @@ class Pipeline:
                 str(temp),
                 file_name="all_features",
                 append=False,
+                include_dataset_metadata=False,
                 clean=False,
             )
             features_path = root / "Features" / "all_features.csv"
