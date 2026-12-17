@@ -407,9 +407,17 @@ def apply_auto_ica_pipeline(
     return data, number_of_reduced_ic
 
 
-def prepare_eeg_data(data, path):
+def prepare_eeg_data(data, path ,montage_path=None):
     """
-    Prepare EEG data by setting channel types and electrode montage when they are not in the data yet
+    Set EEG channel types and load an electrode montage if needed.
+
+    The function selects the montage in the following order.
+
+    1. Keep the existing montage if the recording already has one.
+    2. Otherwise, load the file specified by ``montage_path`` if provided.
+    3. If no path is provided, look for ``*_space-CapTrak_electrodes.tsv``
+       beside the recording and read the coordinate units from the matching
+       ``*_space-CapTrak_coordsystem.json`` file.
 
     Parameters
     ----------
@@ -417,6 +425,9 @@ def prepare_eeg_data(data, path):
         The raw EEG data.
     path : str
         Path to the EEG recording file.
+    montage_path : str or path-like or None, optional
+        Path to a tab-separated file with columns ``name``, ``x``, ``y``, and
+        ``z``. Coordinates in this user-supplied file must be in meters.
 
     Returns
     -------
@@ -436,17 +447,49 @@ def prepare_eeg_data(data, path):
 
     # Set montage if not already set
     montage = data.get_montage()
+
+    if montage is not None:
+        logger.info(
+            "EEG montage already present in the data. "
+            "No external montage file was loaded."
+        )
+
     if montage is None:
+        montage_file = None
         try:
-            search_pattern_montage = os.path.join(base_dir, "*_montage.csv")
-            montage_files = glob.glob(search_pattern_montage, recursive=True)
+            #1. User defined a montage path:
+            if montage_path is not None:
+                montage_file=os.fspath(montage_path)
+                montage_source = "user-specified"
+                scale = 1.0 
 
-            if not montage_files:
-                raise FileNotFoundError("No montage CSV file found!")
+            #2. Otherwise search for BIDS CapTrak electrodes
+            else:
+                search_pattern_montage = os.path.join(base_dir, "*_space-CapTrak_electrodes.tsv")
+                montage_files = glob.glob(search_pattern_montage, recursive=True)
 
-            montage_df = pd.read_csv(montage_files[0])
+                if not montage_files:
+                    raise FileNotFoundError("No BIDS CapTrak electrodes TSV file found!")
+
+                montage_file =montage_files[0]
+                montage_source = "automatically discovered using BIDS conform CapTrak file"
+
+                #also load and process coordsystem file with unit information
+                coordsystem_file = montage_file.replace("_electrodes.tsv", "_coordsystem.json")
+
+                with open(coordsystem_file) as f:
+                    coordsystem = json.load(f)
+
+                scale = {
+                    "m": 1.0,
+                    "cm": 0.01,
+                    "mm": 0.001,
+                    }[coordsystem["EEGCoordinateUnits"]]
+
+            montage_df = pd.read_csv(montage_file, sep="\t")
+
             ch_positions = {
-                row["Channel"]: [row["X"], row["Y"], row["Z"]]
+                row["name"]: [row["x"]*scale, row["y"]*scale, row["z"]*scale,]
                 for _, row in montage_df.iterrows()
             }
             eeg_montage = mne.channels.make_dig_montage(
@@ -455,17 +498,21 @@ def prepare_eeg_data(data, path):
             data.set_montage(eeg_montage)
 
             logger.info(
-                "EEG montage set from %s with %d channel positions",
-                montage_files[0],
+                "EEG montage successfully set. " 
+                "Source: %s, File: %s, Channels: %d",
+                montage_source,
+                montage_file,
                 len(ch_positions),
             )
 
-        except Exception as e:
-            logger.warning(
-                "Could not set EEG montage: %s"
-                " Continuing without a montage. This may raise issues for ICA labeling.",
-                e,
+        except Exception:
+            logger.exception(
+                "Failed to load EEG montage. "
+                "Requested path: %s, attempted file: %s",
+                montage_path,
+                montage_file,
             )
+            raise
 
     return data
 

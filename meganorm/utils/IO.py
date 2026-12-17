@@ -1029,6 +1029,7 @@ def merge_datasets_with_glob(datasets, process_all_sessions=False):
         Dataset configuration dictionary. Each dataset must define
         ``base_dir``, ``task``, and ``ending``. Additional optional entries
         configure recording device, line frequency, empty-room recordings,
+        source-localization inputs, layout, montage and event files.
         source-localization inputs, and event files.
     process_all_sessions : bool, optional
         Create one entry per recording instead of one per subject.
@@ -1097,6 +1098,7 @@ def merge_datasets_with_glob(datasets, process_all_sessions=False):
         demographic_path = dataset_info.get(
             "demographic_path", os.path.join(base_dir, "participants_bids.tsv")
         )
+        montage_path = dataset_info.get("montage_path", None)
 
         # Read the eye condition once per dataset, not once per run.
         eyes_by_subject = {}
@@ -1200,6 +1202,7 @@ def merge_datasets_with_glob(datasets, process_all_sessions=False):
                 "annotation_path": join_with_star(annotation_path),
                 "layout_path": layout_path,
                 "demographic_path": demographic_path,
+                "montage_path": montage_path,
             }
 
             if not process_all_sessions:
