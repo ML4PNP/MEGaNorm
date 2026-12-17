@@ -409,12 +409,15 @@ def apply_auto_ica_pipeline(
 
 def prepare_eeg_data(data, path ,montage_path=None):
     """
-    Prepare EEG data by setting channel types and electrode montage when they are not in the data yet. 
+    Set EEG channel types and load an electrode montage if needed.
 
-    Montage priority logic:
-    1. Existing montage in the EEG data.
-    2. User defined montage path, should include "" for channel_names, and "" "" "" for X,Y,Z coordinates
-    3. Automatically discovered using *_CapTrak_electrodes.tsv following BIDS standards. 
+    The function selects the montage in the following order.
+
+    1. Keep the existing montage if the recording already has one.
+    2. Otherwise, load the file specified by ``montage_path`` if provided.
+    3. If no path is provided, look for ``*_space-CapTrak_electrodes.tsv``
+       beside the recording and read the coordinate units from the matching
+       ``*_space-CapTrak_coordsystem.json`` file.
 
     Parameters
     ----------
@@ -422,10 +425,9 @@ def prepare_eeg_data(data, path ,montage_path=None):
         The raw EEG data.
     path : str
         Path to the EEG recording file.
-    montage_path: str of None, optional
-        Path to user defined montage file, 
-        must be in tsv format and include the columns 'name', 'x', 'y', 'z' 
-        units should be in meters. 
+    montage_path : str or path-like or None, optional
+        Path to a tab-separated file with columns ``name``, ``x``, ``y``, and
+        ``z``. Coordinates in this user-supplied file must be in meters.
 
     Returns
     -------
