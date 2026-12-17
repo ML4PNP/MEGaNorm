@@ -3,64 +3,67 @@
 This file summarizes notable changes to **MEGaNorm**. Detailed release notes are
 available on the [GitHub Releases](https://github.com/ML4PNP/MEGaNorm/releases) page.
 
-## Unreleased
+## [Unreleased]
 
-### EEG ERP analysis
+## [0.2.3] - 2026-12-17
 
-- Support explicit EEG reference-electrode selection, including the offline
-  arithmetic mean of verified left/right mastoids. Validate reference signals,
-  exclude reference-only electrodes from scalp measurements, preserve the final
-  reference through ICA, and retain reference provenance in saved results/reports.
-  Average reference remains the default; unsupported ERP reference strings fail
-  at configuration creation.
-- Use readable multi-page ERP waveform plots with saved feature annotations.
+### EEG event-related potentials (early alpha)
 
+- Run local sensor-space EEG analysis for a cohort through the Python API or
+  for one participant from the command line. Map multiple stimulus codes or
+  annotation descriptions to a single condition.
+- Use an average reference by default or select reference electrodes such as
+  the left and right mastoids. Preserve the chosen reference through ICA and
+  record its provenance. Clean epochs with fixed thresholds or AutoReject.
+- Measure mean amplitude, signed peak amplitude and peak latency for individual
+  channels or named scalp regions. Windows without a two-sided local peak retain
+  their mean amplitude and report missing peak measurements with a QC reason.
+  Recompute peak measurements from earlier development snapshots before
+  pooling them with results from this release.
+- Save condition averages, measurements, trial counts, channel coverage and
+  processing logs. Review participant HTML reports, the cohort index and
+  annotated waveforms without rerunning preprocessing.
+- Optionally bootstrap trials within each condition using the configured random
+  seed. The median and 5th–95th percentiles summarize uncertainty. The original
+  measurements remain the inputs to normative modeling.
+- For users of development snapshots, use `meganorm.utils.erp_outputs` and
+  `meganorm.plots.erp_report` in place of the temporary `utils.erp_bootstrap_outputs`
+  and `utils.erp_index` aliases. The `meganorm.src.erp_bootstrap` import still works.
+- Follow the [ERP tutorial](notebooks/erp_idp_extraction_tutorial.ipynb) for a
+  runnable example. The raw EEG workflow does not support source localization,
+  SLURM execution or automatic pooling of recordings. The cohort pipeline does
+  not save raw signals or individual epochs.
 
-- Pool multiple trigger codes or annotation descriptions into each ERP condition.
-- Measure ERP IDPs from named scalp-region summary waveforms using existing
-  layout dictionaries or custom EEG channel groups. Include regional bootstrap
-  uncertainty, saved averages, plots and channel-coverage QC without changing
-  resting-state processing.
+### Resting-state processing and compatibility
 
-- Replace window extrema with two-sided local ERP peaks. Monotonic/constant
-  windows now yield missing peak metrics with explicit QC; means are unchanged.
-  Use the same detector in bootstrap draws and record `local_extremum_v1` in
-  QC/provenance and reports. Saved older results remain readable unchanged;
-  recompute peak IDPs consistently before pooling measurement methods.
+- Set `process_all_sessions=True` in the configuration used by
+  `auto_parallel_feature_extraction` to process each resting-state recording
+  separately while retaining participant IDs. The default selects one recording.
+- Resting-state EEG now requires an embedded montage, a user-supplied TSV in
+  meters or a BIDS CapTrak electrodes TSV with its coordinate-system JSON.
+  A legacy montage CSV alone no longer suffices for resting-state EEG.
+- Canonical absolute power and both terms of band-power ratios now use a
+  floor of `1e-5` before log transformation. This also changes small positive
+  values. Check the power units before combining results across versions.
+- MEGaNorm now requires `pcntoolkit==1.4.0` and `pytensor>=3.0,<3.4`.
+  Importing MEGaNorm no longer suppresses Python warnings globally.
 
-- Add local dataset-level ERP extraction and a single-participant CLI, with
-  validated annotation/stimulus event mappings and exact participant IDs.
-- Support EEG channel metadata and electrode montages, continuous preprocessing,
-  physiological/ICLabel ICA selection, and fixed-threshold or AutoReject epoch
-  cleaning with explicit trial-loss and interpolation QC.
-- Extract configurable component mean amplitudes, signed peak amplitudes and
-  peak latencies. Preserve missing/invalid measurements with QC reasons and
-  flag peaks at component-window boundaries.
-- Save reusable condition averages, original IDPs, QC, provenance, and detailed
-  timing logs. Add participant HTML reports, a cohort index, and Python helpers
-  for loading and plotting saved results without repeating preprocessing.
-- Add optional reproducible within-condition trial bootstrap using the global
-  random seed. Save compact median and 5th–95th percentile summaries and show
-  pointwise waveform ranges. Original IDPs remain the modeling outputs.
-- Consolidate ERP storage and reporting utilities. Remove the temporary
-  `utils.erp_bootstrap_outputs` and `utils.erp_index` import aliases; use
-  `utils.erp_outputs` and `plots.erp_report`, respectively. The
-  `src.erp_bootstrap` compatibility import remains available. Document the
-  complete workflow, configuration, outputs and a runnable synthetic tutorial.
-  Resting-state defaults and processing remain unchanged.
-- ERP remains limited to local sensor-space EEG processing; the existing SLURM
-  extraction runner and ERP source localization are not supported.
+### Bug fixes
 
-### Reliability and release preparation
-
-- Fit specparam channel models serially to avoid forking multithreaded Python
-  processes and nested all-core worker pools. Scientific fitting settings and
-  outputs are unchanged; large channel sets may fit more slowly.
-
-- Stop suppressing all Python warnings when importing MEGaNorm. Scientific and
-  dependency warnings remain visible according to the application's warning policy.
-- Include a version-independent release checklist in the documentation and source
-  distribution; remove the manifest's dependency on an untracked local release guide.
+- Keep all recordings from a participant in the same training or test set in
+  `prepare_nm_data`. Estimate outlier bounds and imputation values from training
+  data only. Support grouped IQR and z-score filtering with PCNtoolkit 1.4.
+- Prevent duplicate demographic columns during feature collection and preserve
+  leading zeros in participant IDs when joining repeated recordings.
+- Read single Brainstorm bad segments correctly, skip point events without
+  duration and preserve existing annotations on recordings with a measurement date.
+- Skip individual IRASA channels that remain unfittable after rescaling so
+  other channels can still be processed. Fit specparam channels serially to
+  avoid multiprocessing deadlocks. Large channel sets may take longer to fit.
+- Prevent concurrent recordings from overwriting one another's source-model
+  files and protect shared anatomical processing with file locks.
+- Include the ERP tutorial in source distributions and remove the packaging
+  dependency on an untracked local release guide.
 
 ## [0.2.2] - 2026-10-07
 
@@ -140,7 +143,9 @@ Initial public release of MEGaNorm, providing workflows for large-scale EEG/MEG 
 
 See the [v0.1.0 release][0.1.0] for detailed release notes.
 
-[Unreleased]: https://github.com/ML4PNP/MEGaNorm/compare/v0.2.1...dev
+[Unreleased]: https://github.com/ML4PNP/MEGaNorm/compare/v0.2.3...dev
+[0.2.3]: https://github.com/ML4PNP/MEGaNorm/releases/tag/v0.2.3
+[0.2.2]: https://github.com/ML4PNP/MEGaNorm/releases/tag/v0.2.2
 [0.2.1]: https://github.com/ML4PNP/MEGaNorm/releases/tag/v0.2.1
 [0.2.0]: https://github.com/ML4PNP/MEGaNorm/releases/tag/v0.2.0
 [0.1.1]: https://github.com/ML4PNP/MEGaNorm/releases/tag/v0.1.1
