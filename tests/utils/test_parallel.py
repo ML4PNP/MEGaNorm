@@ -15,6 +15,7 @@ from meganorm.utils import parallel
 
 def _subject(rest_record="/data/rest.fif"):
     return {
+        "participant_id": "sub-01",
         "rest_record": rest_record,
         "empty_room_record": None,
         "event_record": "/data/events raw.fif",
@@ -137,6 +138,7 @@ def test_sbatchfile_preserves_spaced_arguments_when_executed(tmp_path):
         "annotation file.annot",
         "layout file.json",
         "demographic file.tsv",
+        "montage file.tsv"
     ]
     env = os.environ.copy()
     env["PATH"] = f"{fake_bin}{os.pathsep}{env['PATH']}"
@@ -176,6 +178,8 @@ def test_sbatchfile_preserves_spaced_arguments_when_executed(tmp_path):
         arguments[13],
         "--demographic_path",
         arguments[14],
+        "--montage_path",
+        arguments[15],
     ]
 
 
@@ -234,6 +238,7 @@ def test_submit_jobs_uses_modules_conda_and_argument_list(monkeypatch, tmp_path)
                 "None",
                 "/data/custom layout.json",
                 "None",
+                "None"
             ],
             {},
         )
@@ -497,6 +502,7 @@ def test_collect_results_cleans_temp_after_success(tmp_path):
 @pytest.mark.unit
 def test_sbatch_feature_extraction_runner_uses_modules_and_conda_env(tmp_path):
     class FakeConfig:
+        analysis_type = "rest"
         apply_mri_template = False
 
         def save(self, save_path, overwrite=False):
@@ -761,7 +767,9 @@ def isolated_feature_driver(monkeypatch, tmp_path):
         return []
 
     monkeypatch.setattr(
-        parallel, "merge_datasets_with_glob", lambda datasets: {"sub-01": _subject()}
+        parallel,
+        "merge_datasets_with_glob",
+        lambda datasets, *, process_all_sessions: {"sub-01": _subject()},
     )
     monkeypatch.setattr(parallel, "submit_jobs", submit)
     monkeypatch.setattr(parallel, "check_jobs_status", check)

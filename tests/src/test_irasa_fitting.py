@@ -101,15 +101,17 @@ def test_optimizer_exception_retries_only_affected_channel(monkeypatch, caplog):
     assert "optimizer failed" in caplog.text
 
 
-def test_scaled_optimizer_failure_is_not_hidden(monkeypatch):
+def test_scaled_optimizer_failure_marks_channel_and_logs_reason(monkeypatch, caplog):
     source = spectrum([np.full(75, 0.5)])
 
     def fail(self, **kwargs):
         raise RuntimeError("no stable fit")
 
     monkeypatch.setattr(AperiodicEpochsSpectrum, "fit_aperiodic_model", fail)
-    with pytest.raises(RuntimeError, match="no stable fit"):
-        fe._fit_aperiodic_with_retry(source, fit_func="fixed", fit_bounds=(4, 39))
+    fit = fe._fit_aperiodic_with_retry(source, fit_func="fixed", fit_bounds=(4, 39))
+    assert fit.gof.ch_name.tolist() == ["MEG0"]
+    assert np.isnan(fit.gof.R2.item())
+    assert "no stable fit" in caplog.text
 
 
 def test_scaled_fixed_offset_retains_original_log_power_units():

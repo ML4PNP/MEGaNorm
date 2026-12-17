@@ -12,7 +12,7 @@ from pyrasa.utils.types import AperiodicFit
 from meganorm.layouts.layouts import load_specific_layout
 
 logger = logging.getLogger(__name__)
-
+EPS = 1e-5
 
 def abs_canonical_power(
     psd: np.ndarray, freqs: np.ndarray, fmin: Union[int, float], fmax: Union[int, float]
@@ -34,7 +34,7 @@ def abs_canonical_power(
     Returns
     -------
     float
-        Log-transformed absolute power in the specified frequency band.
+        Log-transformed absolute power, floored at EPS before taking the log.
 
     Notes
     -------
@@ -44,8 +44,9 @@ def abs_canonical_power(
     band_indices = np.logical_and(freqs >= fmin, freqs <= fmax)
     band_power = np.trapezoid(psd[band_indices], freqs[band_indices])
 
-    return np.log(band_power) if band_power > 0 else np.nan
-
+    if not np.isfinite(band_power):
+        return np.nan                    
+    return np.log(max(band_power, EPS))   
 
 def rel_canonical_power(
     psd: np.ndarray, freqs: np.ndarray, fmin: Union[int, float], fmax: Union[int, float]
@@ -289,8 +290,8 @@ def band_power_ratio(psd, freqs, fmin_num, fmax_num, fmin_den, fmax_den):
     Returns
     -------
     float
-        Natural logarithm of power_numerator / power_denominator, or np.nan
-        if either band's integrated power is non-positive.
+        Natural log of the ratio after flooring each band power at EPS.
+        Non-finite band powers return np.nan.
     """
     idx_num = np.logical_and(freqs >= fmin_num, freqs <= fmax_num)
     idx_den = np.logical_and(freqs >= fmin_den, freqs <= fmax_den)
@@ -298,9 +299,9 @@ def band_power_ratio(psd, freqs, fmin_num, fmax_num, fmin_den, fmax_den):
     power_num = np.trapezoid(psd[idx_num], freqs[idx_num])
     power_den = np.trapezoid(psd[idx_den], freqs[idx_den])
 
-    if power_num <= 0 or power_den <= 0:
+    if not (np.isfinite(power_num) and np.isfinite(power_den)):
         return np.nan
-    return np.log(power_num / power_den)
+    return np.log(max(power_num, EPS) / max(power_den, EPS))
 
 
 def compute_hemispheric_asymmetry(
@@ -1188,6 +1189,10 @@ def _fit_aperiodic_with_retry(spectrum, *, fit_func, fit_bounds):
     Normalize retry inputs so PyRASA's internal scaling factor is one, then
     restore physical units explicitly. This avoids depending on PyRASA's
     version-specific rescaling of model spectra and logarithmic offsets.
+
+    If a channel cannot be fitted even after rescaling (e.g. its spectrum is
+    zero or non-finite), it gets a placeholder fit with R2 = NaN, so the R2
+    gate in `feature_extract` skips it instead of the whole subject failing.
     """
     fits = []
     for name in spectrum.ch_names:
@@ -1209,35 +1214,56 @@ def _fit_aperiodic_with_retry(spectrum, *, fit_func, fit_bounds):
                 name,
                 reason,
             )
-            values = channel.get_data().copy()
-            mask = (channel.freqs >= fit_bounds[0]) & (channel.freqs <= fit_bounds[1])
-            minimum = values[..., mask].min()
-            if not np.isfinite(minimum) or minimum <= 0:
-                raise ValueError(
-                    f"Cannot scale IRASA channel {name}: fit power must be finite and positive."
+            try:
+                values = channel.get_data().copy()
+                mask = (channel.freqs >= fit_bounds[0]) & (
+                    channel.freqs <= fit_bounds[1]
                 )
-            normalization = 0.5 / minimum
-            normalized = AperiodicEpochsSpectrum(
-                values * normalization,
-                channel.info,
-                freqs=channel.freqs,
-                events=channel.events,
-                event_id=channel.event_id,
-            )
-            fit = normalized.fit_aperiodic_model(
-                scale=True, fit_func=fit_func, fit_bounds=fit_bounds
-            )
-            # Both built-in PyRASA fits define Offset in log10 power units.
-            fit.aperiodic_params["Offset"] -= np.log10(normalization)
-            fit.model["aperiodic_model"] /= normalization
-            logger.info(
-                "IRASA channel %s: scaled retry R2=%s.", name, fit.gof["R2"].item()
-            )
+                minimum = values[..., mask].min()
+                if not np.isfinite(minimum) or minimum <= 0:
+                    raise ValueError("fit power must be finite and positive")
+                normalization = 0.5 / minimum
+                normalized = AperiodicEpochsSpectrum(
+                    values * normalization,
+                    channel.info,
+                    freqs=channel.freqs,
+                    events=channel.events,
+                    event_id=channel.event_id,
+                )
+                fit = normalized.fit_aperiodic_model(
+                    scale=True, fit_func=fit_func, fit_bounds=fit_bounds
+                )
+                # Both built-in PyRASA fits define Offset in log10 power units.
+                fit.aperiodic_params["Offset"] -= np.log10(normalization)
+                fit.model["aperiodic_model"] /= normalization
+                logger.info(
+                    "IRASA channel %s: scaled retry R2=%s.",
+                    name,
+                    fit.gof["R2"].item(),
+                )
+            except Exception as error:
+                logger.warning(
+                    "IRASA channel %s: no usable aperiodic fit (%s); "
+                    "it will be excluded by the R2 check.",
+                    name,
+                    error,
+                )
+                fit = _empty_aperiodic_fit(name)
         fits.append(fit)
+
     return AperiodicFit(
         aperiodic_params=pd.concat([fit.aperiodic_params for fit in fits]),
         gof=pd.concat([fit.gof for fit in fits]),
         model=pd.concat([fit.model for fit in fits]),
+    )
+
+
+def _empty_aperiodic_fit(ch_name):
+    """Placeholder fit with R2 = NaN so the channel is skipped downstream."""
+    return AperiodicFit(
+        aperiodic_params=pd.DataFrame({"ch_name": [ch_name]}),
+        gof=pd.DataFrame({"ch_name": [ch_name], "R2": [np.nan]}),
+        model=pd.DataFrame(),
     )
 
 

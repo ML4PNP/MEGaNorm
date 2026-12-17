@@ -11,7 +11,15 @@ import matplotlib.pyplot as plt
 import glob
 from datetime import datetime
 from meganorm.src.source_localization import source_localization, numpy_to_mne_epoch
-from meganorm.utils.IO import Config, load_recording, select_session_path, infer_device
+from meganorm.utils.erp import require_rest_runner
+from meganorm.utils.IO import (
+    Config,
+    load_recording,
+    select_session_path,
+    infer_device,
+    parse_run_key,
+    load_demographic_file,
+)
 from meganorm.src.preprocess import (
     preprocess,
     segment_epoch,
@@ -92,7 +100,12 @@ def main_argparser(args=None):
     # Positional Arguments
     parser.add_argument("dir", type=str, help="Address to your data")
     parser.add_argument("save_dir", type=str, help="Where to save extracted features")
-    parser.add_argument("subject", type=str, help="Participant ID")
+    parser.add_argument(
+        "subject",
+        type=str,
+        help="Participant ID, or run name '<participant>_RunXX_<eyes>_<number>' "
+        "when process_all_sessions is True. Used to name all output files.",
+    )
     parser.add_argument("configs", type=str)
     # Optional arguments
     parser.add_argument(
@@ -170,6 +183,24 @@ def main_argparser(args=None):
         help="Path to this dataset's participants/demographic table. The file "
         "need not be named 'participants_bids.tsv' nor live inside the dataset "
         "directory. Used for template-MRI age matching.",
+    )
+    parser.add_argument(
+        "--erp_events",
+        type=str,
+        default=None,
+        help="Path to an ERPEventSpec JSON file for ERP analysis.",
+    )
+    parser.add_argument(
+        "--montage_path",
+        type=str,
+        default=None,
+        help="Path to the resting-state EEG montage TSV file.",
+    )
+
+    parser.add_argument(
+        "--defer_demographics",
+        action="store_true",
+        help="Leave demographics to the pipeline join, retaining the file for MRI matching.",
     )
     return parser.parse_args(args)
 
@@ -267,6 +298,73 @@ def main(args):
     """
     # parse the arguments
     args = main_argparser(args)
+    configs = Config.load(args.configs)
+    if configs.analysis_type == "erp":
+        from uuid import uuid4
+        from meganorm.src.erp import process_erp_recording
+        from meganorm.utils.erp import (
+            ERPEventSpec,
+            erp_metadata_paths,
+            validate_erp_subject_id,
+            write_erp_json,
+        )
+
+        if not getattr(args, "erp_events", None):
+            raise ValueError(
+                "ERP analysis requires --erp_events pointing to an event specification JSON file."
+            )
+        if configs.save_preprocessed_data or configs.save_segmented_data:
+            raise ValueError(
+                "ERP raw/epoch saving is not supported by this runner yet."
+            )
+        for option in (
+            "empty_room_recording_path",
+            "surfaces_dir",
+            "event_record",
+            "event_of_interest",
+            "device_type",
+            "pos_file",
+            "trans_file",
+            "annotation_path",
+            "layout_path",
+            "demographic_path",
+            "montage_path",
+        ):
+            if getattr(args, option, None) not in (None, "None"):
+                raise ValueError(
+                    f"--{option} is unsupported for the ERP participant runner."
+                )
+        spec = ERPEventSpec.model_validate_json(Path(args.erp_events).read_text())
+        configs.erp.validate_events(spec)
+        validate_erp_subject_id(args.subject)
+        path = Path(select_session_path(args.dir, configs.which_meg_session)).resolve()
+        if not path.exists():
+            raise FileNotFoundError(path)
+        erp_metadata_paths(path)
+        parent = (Path(args.save_dir).expanduser() / "erp").resolve()
+        if parent.is_relative_to(path.parent) or path.is_relative_to(parent):
+            raise ValueError(
+                "ERP output directory must be separate from the recording directory."
+            )
+        root = parent / uuid4().hex
+        root.mkdir(parents=True, exist_ok=False)
+        write_erp_json(root / "config.json", configs.model_dump(mode="json"))
+        result = process_erp_recording(
+            path,
+            args.subject,
+            config=configs,
+            event_spec=spec,
+            output_root=root,
+            line_freq=(
+                None if args.line_freq in (None, "None") else float(args.line_freq)
+            ),
+        )
+        if not np.isfinite(result.features.to_numpy()).any():
+            raise ValueError(f"No requested ERP IDP is usable; inspect {root}.")
+        return result
+    require_rest_runner(configs)
+    if args.erp_events is not None:
+        raise ValueError("--erp_events requires analysis_type='erp'.")
     os.makedirs(args.save_dir, exist_ok=True)
     logger = set_logger(args, ["mne", "numexpr", "dipy"])
 
@@ -285,14 +383,15 @@ def main(args):
         "annotation_path",
         "layout_path",
         "demographic_path",
+        "montage_path"
     ]:
         if getattr(args, attr) == "None":
             setattr(args, attr, None)
 
-    configs = Config.load(args.configs)
+    participant_id, run, eye_condition = parse_run_key(args.subject)
 
     if configs.apply_source_localization and not configs.apply_mri_template:
-        freesurfer_data_path = os.path.join(args.surfaces_dir, args.subject)
+        freesurfer_data_path = os.path.join(args.surfaces_dir, participant_id)
         if not os.path.isdir(freesurfer_data_path):
             error_msg = f"The Freesurfer file corresponding to this subject is not found in {freesurfer_data_path}."
             logger.error(error_msg)
@@ -301,7 +400,7 @@ def main(args):
     current = Path(args.save_dir)
     project_dir = current.parent
 
-    session = configs.which_meg_session
+    session = 0 if configs.process_all_sessions else configs.which_meg_session
 
     path = select_session_path(args.dir, session)
     empty_room_recording_path = select_session_path(args.empty_room_recording_path, -1)
@@ -312,12 +411,14 @@ def main(args):
 
     event_of_interest = int(args.event_of_interest) if event_record else None
 
-    paths = args.dir.split("*")
-    paths = list(filter(lambda x: len(x), paths))
-    logger.warning(
-        f"{len(paths)} recordings were detected for this subject. "
-        f"Session {session} will be used in this analysis."
-    )
+    if configs.process_all_sessions:
+        logger.info(f"Processing run {run} of {participant_id}: {path}")
+    else:
+        paths = [p for p in args.dir.split("*") if p]
+        logger.warning(
+            f"{len(paths)} recordings were detected for this subject. "
+            f"Session {session} will be used in this analysis."
+        )
 
     device = infer_device(path, args.device_type, configs.which_sensor, logger)
     # ------------------------------------------------------------ load data
@@ -348,7 +449,7 @@ def main(args):
 
     # ------------------------------------------------------------
     if configs.which_sensor == "eeg":
-        data = prepare_eeg_data(data, path)
+        data = prepare_eeg_data(data, path, montage_path= args.montage_path)
 
     which_sensor_dict = dict.fromkeys(["meg", "mag", "grad", "eeg", "opm"], False)
     which_sensor_dict[configs.which_sensor] = True
@@ -504,7 +605,8 @@ def main(args):
         stc, labels = source_localization(
             recording_path=path,
             project_dir=project_dir,
-            subject=args.subject,
+            subject=participant_id,
+            output_id=args.subject,
             subjects_dir=args.surfaces_dir,
             subject_to="fsaverage",
             data=filtered_data,
@@ -598,6 +700,32 @@ def main(args):
             features["scanner"] = device
         elif column == "number_of_epochs":
             features["number_of_epochs"] = n_kept
+
+    # Attach this participant's demographics from this run's own file.
+    if (
+        not args.defer_demographics
+        and args.demographic_path
+        and os.path.exists(args.demographic_path)
+    ):
+        demo = load_demographic_file(args.demographic_path)
+        if participant_id in demo.index:
+            demo_row = demo.loc[[participant_id]].copy()
+            demo_row.index = features.index
+            demo_row.insert(0, "participant_id", participant_id)
+            demo_row = demo_row.drop(
+                columns=[c for c in demo_row.columns if c in features.columns]
+            )
+            features = pd.concat([demo_row, features], axis=1)
+        else:
+            logger.warning(
+                f"{participant_id} not found in {args.demographic_path}; "
+                "no demographics added."
+            )
+    if configs.process_all_sessions:
+        features["participant_id"] = participant_id
+        features["run"] = run
+        features["eye_condition"] = eye_condition
+
 
     features.to_csv(os.path.join(args.save_dir, f"{args.subject}.csv"))
 

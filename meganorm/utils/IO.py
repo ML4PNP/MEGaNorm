@@ -11,7 +11,6 @@ from typing import Literal, Dict, Tuple, List, Optional
 from typing import Optional
 import warnings
 from typing import Union
-from typing import ClassVar
 from mne.io.artemis123.utils import _read_pos
 from pydantic import (
     BaseModel,
@@ -26,7 +25,31 @@ from pydantic import (
     model_validator,
 )
 from mne.io.constants import FIFF
+from meganorm.utils.erp import (
+    _ERPTaskSettings,
+    resolve_ica_settings,
+    resolve_ica_fit_settings,
+    _names,
+    _name,
+)
+import logging
+import secrets
 
+logger = logging.getLogger(__name__)
+
+
+_EYE_CODES = {
+    "ec": "EC",
+    "closed": "EC",
+    "eyeclosed": "EC",
+    "eyesclosed": "EC",
+    "eo": "EO",
+    "open": "EO",
+    "eyeopen": "EO",
+    "eyesopen": "EO",
+    "dr": "DR",
+    "darkroom": "DR",
+}
 
 class BandRatio(BaseModel):
     numerator: Literal["Delta", "Theta", "Alpha", "Beta", "Gamma"]
@@ -36,12 +59,40 @@ class BandRatio(BaseModel):
 class Config(BaseModel):
     """
     Configuration for preprocessing, artifact correction, source localization,
-    and spectral feature extraction of neurophysiological signals (MEG/EEG/OPM).
+    and spectral or ERP feature extraction of neurophysiological signals.
 
     Parameters
     ----------
+    analysis_type : {'rest', 'erp'}, default='rest'
+        Analysis workflow. ERP raw-data processing requires ``which_sensor='eeg'``.
+        Defaults listed below describe resting-state analysis unless stated
+        otherwise. ERP resolves its own defaults for shared preprocessing fields;
+        explicit values override them. See the configuration guide for details.
+    erp : dict or None, optional
+        ERP epoch settings (``tmin``, ``tmax``, ``baseline``), ``min_trials``,
+        named ``components``, output flags, and optional ``bootstrap`` and
+        ``bootstrap_n_repeats``. Only valid with ``analysis_type='erp'``.
+        Bootstrap is disabled by default; the default repetition count is 100.
+        Original measurements remain the primary IDPs when it is enabled.
+    ica_mode : {'auto', 'physiological', 'iclabel', 'none'}, default='auto'
+        ERP component-selection strategy. Auto chooses physiological channels
+        when usable, otherwise ICLabel. ``apply_ica=False`` disables ICA.
+    ica_l_freq : float, default=1.0
+        ERP ICA fitting-copy high-pass cutoff in Hz, separate from the analysis
+        filter. ICLabel requires at least 1 Hz.
+    ica_h_freq : float or None, optional
+        ERP ICA fitting-copy low-pass cutoff in Hz. None follows the resolved
+        analysis low-pass setting.
+    ica_resample_sfreq : float or None, optional
+        ERP ICA fitting-copy sampling rate in Hz. None preserves its input rate.
+    ica_label_threshold : float, default=0.8
+        ERP ICLabel artifact probability threshold in (0, 1].
     which_meg_session : int, default=0
         Index of the MEG session to process.
+    process_all_sessions : bool, default=False
+        Process every matched recording of a participant as a separate job
+        instead of only `which_meg_session`. Outputs are then named
+        `<participant>_RunXX_<eye condition>_<random number>`.
     which_layout : {"all", "lobe", None}, default="all"
         Sensor layout grouping used for reporting/analysis.
     which_sensor : {"mag", "grad", "meg", "eeg", "opm"}, default="meg"
@@ -114,7 +165,9 @@ class Config(BaseModel):
     EEG Reference & Bad-Segment Rejection
     ----------------------------------------
     rereference_method : {"average", "REST", None}, default="average"
-        EEG re-referencing scheme.
+        EEG re-referencing scheme. ERP also accepts a sequence of exact EEG/misc
+        reference-electrode names; their arithmetic mean is subtracted and the
+        reference-only channels are excluded from scalp analysis.
     bad_segment_removal_method : {"autoreject", "fixed_thr", None}, default="autoreject"
         Method for rejecting bad data segments.
     mag_var_threshold, grad_var_threshold, eeg_var_threshold : float
@@ -260,8 +313,12 @@ class Config(BaseModel):
     model_config = {"extra": "forbid"}
 
     which_meg_session: int = 0  # the first session
+    process_all_sessions: bool = False
 
     which_layout: Literal["all", "lobe", None] = "all"
+    analysis_type: Literal["rest", "erp"] = "rest"
+    erp: _ERPTaskSettings | None = None
+
     which_sensor: Literal["mag", "grad", "meg", "eeg", "opm"] = "meg"
 
     drop_noisy_flat_channel: bool = True
@@ -270,14 +327,14 @@ class Config(BaseModel):
 
     # ICA
     apply_ica_elbow_detection: bool = False
-    ica_n_component: Optional[PositiveInt] = None
+    ica_n_component: int | float | None = None
     ica_max_iter: PositiveInt = 800
     ica_method: Literal["fastica", "infomax", "picard"] = "fastica"
 
-    cutoffFreqLow: float = 1.0
-    cutoffFreqHigh: PositiveInt = 40
+    cutoffFreqLow: float | None = 1.0
+    cutoffFreqHigh: PositiveInt | PositiveFloat | None = 40
 
-    resampling_rate: PositiveInt = 300
+    resampling_rate: PositiveInt | PositiveFloat | None = 300
     digital_filter: bool = True
     notch_filter: bool = True
 
@@ -310,16 +367,16 @@ class Config(BaseModel):
     auto_ica_corr_thr: confloat(ge=0, le=1) = 0.5
 
     save_segmented_data: bool = False
-    rereference_method: Literal["average", "REST", None] = "average"
+    rereference_method: str | tuple[str, ...] | None = "average"
 
     bad_segment_removal_method: Literal["autoreject", "fixed_thr", None] = "autoreject"
 
     mag_var_threshold: float = 5000e-15
     grad_var_threshold: float = 5000e-13
-    eeg_var_threshold: float = 40e-6
+    eeg_var_threshold: float | None = 40e-6
     mag_flat_threshold: float = 10e-15
     grad_flat_threshold: float = 10e-13
-    eeg_flat_threshold: float = 1e-6
+    eeg_flat_threshold: float | None = 1e-6
     zscore_std_thresh: PositiveInt = 15
 
     segments_tmin: PositiveInt = 20
@@ -330,7 +387,7 @@ class Config(BaseModel):
     save_preprocessed_data: bool = False
 
     # autoreject
-    autoreject_n_interpolates: List[int] = [1, 4, 8, 16, 32]
+    autoreject_n_interpolates: List[int] | None = [1, 4, 8, 16, 32]
     autoreject_consensus_percs: List[float] = list(np.linspace(0, 1.0, 11))
     autoreject_cv: Union[int, Literal["auto"]] = "auto"
     autoreject_thresh_method: Literal["bayesian_optimization", "random_search"] = (
@@ -481,8 +538,201 @@ class Config(BaseModel):
             )
         return value
 
+    # Independent fit-copy settings are ERP-specific, never a second config.
+    ica_l_freq: PositiveFloat = 1.0
+    ica_h_freq: PositiveFloat | None = None
+    ica_resample_sfreq: PositiveFloat | None = None
+    ica_mode: Literal["auto", "physiological", "iclabel", "none"] = "auto"
+    ica_label_threshold: confloat(gt=0, le=1) = 0.8
+
+    @model_validator(mode="before")
+    @classmethod
+    def resolve_analysis_defaults(cls, values):
+        """Apply ERP defaults or validate legacy REST input constraints before parsing."""
+        if not isinstance(values, dict):
+            return values
+        values = dict(values)
+        if values.get("analysis_type", "rest") == "erp":
+            defaults = dict(
+                cutoffFreqLow=0.1,
+                cutoffFreqHigh=35.0,
+                resampling_rate=None,
+                erp={},
+                notch_filter=False,
+                drop_noisy_flat_channel=False,
+                ica_method="infomax",
+                auto_ica_corr_thr=0.8,
+                bad_segment_removal_method="fixed_thr",
+                eeg_var_threshold=150e-6,
+                eeg_flat_threshold=None,
+                autoreject_cv=5,
+                autoreject_n_interpolates=None,
+                autoreject_consensus_percs=[0.2, 0.4, 0.6, 0.8, 1.0],
+            )
+            for name, default in defaults.items():
+                values.setdefault(name, default)
+            if values.get("ica_h_freq") is None:
+                values["ica_h_freq"] = values["cutoffFreqHigh"]
+        else:
+            # Preserve the established REST input constraints for widened fields.
+            from pydantic import TypeAdapter
+
+            for name in ("cutoffFreqHigh", "resampling_rate"):
+                if name in values:
+                    values[name] = TypeAdapter(PositiveInt).validate_python(
+                        values[name]
+                    )
+            if "ica_n_component" in values and values["ica_n_component"] is not None:
+                values["ica_n_component"] = TypeAdapter(PositiveInt).validate_python(
+                    values["ica_n_component"]
+                )
+            if values.get("rereference_method", "average") not in (
+                "average",
+                "REST",
+                None,
+            ):
+                raise ValueError("REST reference must be average, REST or None.")
+            for name in (
+                "cutoffFreqLow",
+                "eeg_var_threshold",
+                "eeg_flat_threshold",
+                "autoreject_n_interpolates",
+            ):
+                if name in values and values[name] is None:
+                    raise ValueError(f"{name} cannot be None for REST.")
+        return values
+
+    def validate_sampling_rate(self, sfreq, *, include_ica=True):
+        """Validate analysis and ICA fit filters against recording Nyquist.
+
+        Parameters
+        ----------
+        sfreq : float
+            Sampling rate in Hz; must be finite and positive.
+        include_ica : bool, default=True
+            Also validate the ICA fit cutoffs against this rate and the configured
+            ICA resampling rate. False checks only enabled analysis filtering.
+
+        Returns
+        -------
+        None
+            Validation succeeds without modifying the configuration.
+
+        Raises
+        ------
+        ValueError
+            If the rate is invalid, an enabled filter cutoff reaches Nyquist, or
+            enabled ICA fit settings are inconsistent.
+        """
+        if not np.isfinite(sfreq) or sfreq <= 0:
+            raise ValueError("Sampling rate must be finite and positive.")
+        if include_ica:
+            resolve_ica_fit_settings(self, sfreq)
+        if self.digital_filter and any(
+            value is not None and value >= sfreq / 2
+            for value in (self.cutoffFreqLow, self.cutoffFreqHigh)
+        ):
+            raise ValueError("Filter cutoffs must be below the Nyquist frequency.")
+
+    @model_validator(mode="after")
+    def analysis_settings_mv(self):
+        """Validate cross-field analysis, ERP preprocessing and rejection settings."""
+        if self.analysis_type == "rest" and self.erp is not None:
+            raise ValueError("ERP settings require analysis_type='erp'.")
+        if self.analysis_type == "erp":
+            if self.erp is None:
+                raise ValueError("ERP analysis requires ERP settings.")
+            if self.which_sensor != "eeg" or self.apply_source_localization:
+                raise ValueError(
+                    "Integrated ERP configuration supports EEG sensor space only."
+                )
+            if self.apply_ica_elbow_detection:
+                raise ValueError(
+                    "ERP apply_ica_elbow_detection is unsupported; set it to False."
+                )
+            if self.notch_filter or self.drop_noisy_flat_channel:
+                raise ValueError(
+                    "ERP notch_filter and drop_noisy_flat_channel are unsupported; set them to False."
+                )
+            resolve_ica_settings(self)
+            resolve_ica_fit_settings(self)
+            for value in (
+                self.cutoffFreqLow,
+                self.cutoffFreqHigh,
+                self.resampling_rate,
+                self.ica_l_freq,
+                self.ica_h_freq,
+                self.ica_resample_sfreq,
+            ):
+                if value is not None and (not np.isfinite(value) or value <= 0):
+                    raise ValueError(
+                        "Filter and sampling frequencies must be positive and finite."
+                    )
+            if (
+                self.cutoffFreqLow is not None
+                and self.cutoffFreqHigh is not None
+                and self.cutoffFreqLow >= self.cutoffFreqHigh
+            ):
+                raise ValueError("cutoffFreqLow must be below cutoffFreqHigh.")
+            n = self.ica_n_component
+            if n is not None and not (
+                type(n) is int and n >= 2 or type(n) is float and 0 < n < 1
+            ):
+                raise ValueError(
+                    "ICA components must be an integer >=2 or a fraction in (0, 1)."
+                )
+            if (
+                not np.isfinite(self.auto_ica_corr_thr)
+                or not 0 < self.auto_ica_corr_thr <= 1
+            ):
+                raise ValueError("ICA correlation threshold must be in (0, 1].")
+            if isinstance(self.rereference_method, str):
+                if self.rereference_method != "average":
+                    raise ValueError(
+                        "ERP reference must be 'average', None, or a list of channel names."
+                    )
+            elif self.rereference_method is not None:
+                _names(self.rereference_method)
+            for value in (self.eeg_var_threshold, self.eeg_flat_threshold):
+                if value is not None and (not np.isfinite(value) or value <= 0):
+                    raise ValueError(
+                        "EEG rejection thresholds must be positive and finite."
+                    )
+            if (
+                self.eeg_var_threshold is not None
+                and self.eeg_flat_threshold is not None
+                and self.eeg_flat_threshold >= self.eeg_var_threshold
+            ):
+                raise ValueError("Flat threshold must be below rejection threshold.")
+            if self.resampling_rate is not None:
+                self.validate_sampling_rate(self.resampling_rate, include_ica=False)
+            if type(self.random_state) is not int or self.random_state < 0:
+                raise ValueError("ERP random_state must be a nonnegative integer.")
+            if self.bad_segment_removal_method == "autoreject":
+                if type(self.autoreject_cv) is not int or self.autoreject_cv < 2:
+                    raise ValueError("ERP autoreject_cv must be an integer >=2.")
+                counts = self.autoreject_n_interpolates
+                if counts is not None and (
+                    not counts or min(counts) < 0 or len(set(counts)) != len(counts)
+                ):
+                    raise ValueError(
+                        "autoreject_n_interpolates must contain unique nonnegative integers."
+                    )
+                consensus = self.autoreject_consensus_percs
+                if (
+                    not consensus
+                    or len(set(consensus)) != len(consensus)
+                    or any(not np.isfinite(v) or not 0 < v <= 1 for v in consensus)
+                ):
+                    raise ValueError(
+                        "autoreject_consensus_percs must contain unique finite fractions in (0, 1]."
+                    )
+        return self
+
     @model_validator(mode="after")
     def processing_ranges_mv(self):
+        if self.analysis_type == "erp":
+            return self
         if not 0 <= self.segments_overlap < self.segments_length:
             raise ValueError(
                 "segments_overlap must be nonnegative and shorter than segments_length."
@@ -935,14 +1185,6 @@ def merge_fidp_demo(
     Returns
     -------
     data : pandas.DataFrame
-        Merged DataFrame containing both demographic information and feature data,
-        with participants indexed as strings.
-
-    Raises
-    ------
-    FileNotFoundError
-        If the 'participants_bids.tsv' file is missing in any of the dataset paths or
-        the 'all_features.csv' file is missing in the provided features directory.
     """
 
     demographic_df = pd.DataFrame()
@@ -965,51 +1207,71 @@ def merge_fidp_demo(
     if drop_columns:
         demographic_df.drop(columns=drop_columns, errors="ignore", inplace=True)
 
-    # Load features
     feature_path = os.path.join(features_dir, "all_features.csv")
     if not os.path.exists(feature_path):
         raise FileNotFoundError(
             f"The file 'all_features.csv' is missing in the directory: {features_dir}."
         )
-    features_df = pd.read_csv(feature_path, index_col=0, dtype={0: str})
+    features_df = pd.read_csv(feature_path, index_col=0, dtype={0: str, "participant_id": str})
     features_df.index = features_df.index.astype(str)
 
-    # Merge demographic and features
-    data = demographic_df.join(features_df, how="inner")
+    if "participant_id" in features_df.columns:
+        # One row per run: give every run its participant's demographics.
+        # Columns present in both (e.g. eye condition) keep the per-run value.
+        features_df["participant_id"] = features_df["participant_id"].astype(str)
+        overlap = [c for c in demographic_df.columns if c in features_df.columns]
+        demo_cols = [c for c in demographic_df.columns if c not in overlap]
+        data = features_df.join(
+            demographic_df[demo_cols], on="participant_id", how="inner"
+        )
+        # Demographic columns first, as in the one-row-per-participant layout.
+        data = data[demo_cols + list(features_df.columns)]
+    else:
+        # Merge demographic and features
+        data = demographic_df.join(features_df, how="inner")
+
     data.index.name = None
 
     return data
 
 
-def merge_datasets_with_glob(datasets):
+def merge_datasets_with_glob(datasets, process_all_sessions=False):
     """
     Merges file paths across multiple datasets using glob pattern matching.
 
     This function walks through the provided datasets' base directories to find
-    subject folders and file paths matching a specified task and file ending. It
-    creates a dictionary mapping each subject to a glob pattern that can be used
-    to aggregate files across multiple runs or sessions.
+    subject folders and file paths matching a specified task and file ending.
+
+    If `process_all_sessions` is False, each subject gets one entry keyed by
+    its ID, holding all its matched recordings joined with '*'; the session
+    used is chosen later by `which_meg_session`.
+
+    If `process_all_sessions` is True, each matched recording gets its own
+    entry keyed '<subject>_RunXX_<eye condition>_<random number>'. The random
+    number is drawn once per subject per launch and shared by all its runs.
+    Event, trans and annotation files are paired with the recordings by
+    position, which requires one such file per recording.
 
     Parameters
     ----------
-    ddatasets : dict
+    datasets : dict
         Dataset configuration dictionary. Each dataset must define
         ``base_dir``, ``task``, and ``ending``. Additional optional entries
         configure recording device, line frequency, empty-room recordings,
+        source-localization inputs, layout, montage and event files.
         source-localization inputs, and event files.
+    process_all_sessions : bool, optional
+        Create one entry per recording instead of one per subject.
+        Default is False.
 
     Returns
     -------
     dict
-        A dictionary mapping subject IDs to a glob-style path string that aggregates
-        all matching files for that subject. Only subjects with at least one matched
-        file are included.
-
-    Notes
-    -----
-    This function is designed to assist in scenarios where each subject may have
-    multiple files (e.g., different runs or sessions), and the goal is to create
-    a single pattern that can be used to load all related files for a subject.
+        Mapping of entry keys to metadata. Every entry holds
+        'participant_id' (the plain subject ID) and 'run_index' (None when
+        `process_all_sessions` is False). With multiple runs, entries also
+        hold 'eye_condition'. Only subjects with at least one matched file
+        are included.
     """
 
     def join_with_star(lst):
@@ -1018,6 +1280,18 @@ def merge_datasets_with_glob(datasets):
         if len(lst) == 1:
             return lst[0] + "*"
         return "*".join(lst)
+
+    def pick_for_run(paths, run_index, n_runs, what, run_name):
+        """Pair a per-run file with its recording by position."""
+        if not paths:
+            return None
+        if len(paths) == n_runs:
+            return paths[run_index] + "*"
+        logger.warning(
+            f"{run_name}: {len(paths)} {what} files for {n_runs} recordings; "
+            f"cannot pair them, so no {what} file is used."
+        )
+        return None
 
     subjects = {}
 
@@ -1053,6 +1327,19 @@ def merge_datasets_with_glob(datasets):
         demographic_path = dataset_info.get(
             "demographic_path", os.path.join(base_dir, "participants_bids.tsv")
         )
+        montage_path = dataset_info.get("montage_path", None)
+
+        # Read the eye condition once per dataset, not once per run.
+        eyes_by_subject = {}
+        if process_all_sessions and demographic_path and os.path.exists(demographic_path):
+            demo = load_demographic_file(demographic_path)
+            if "eyes" in demo.columns:
+                eyes_by_subject = demo["eyes"].to_dict()
+            else:
+                logger.warning(
+                    f"No 'eyes' column in {demographic_path}; "
+                    "eye condition will be 'eyesNA' in file names."
+                )
 
         dirs = sorted(
             d for d in os.listdir(base_dir) if os.path.isdir(os.path.join(base_dir, d))
@@ -1127,27 +1414,67 @@ def merge_datasets_with_glob(datasets):
             else:
                 annotation_path = None
 
-            subjects.update(
-                {
-                    subj: {
-                        "rest_record": join_with_star(rs_record_paths),
-                        "device": device,
-                        "line_freq": str(line_freq),
-                        "empty_room_record": join_with_star(er_record_paths),
-                        "mri_surface": surface,
-                        "dataset_name": dataset_name,
-                        "event_record": join_with_star(event_record_paths),
-                        "event_of_interest": str(event_of_interest),
-                        "trans_path": join_with_star(trans_path),
-                        "pos_path": join_with_star(pos_path),
-                        "annotation_path": join_with_star(annotation_path),
-                        "layout_path": layout_path,
-                        "demographic_path": demographic_path,
-                    }
+            entry = {
+                "participant_id": subj,
+                "run_index": None,
+                "rest_record": join_with_star(rs_record_paths),
+                "device": device,
+                "line_freq": str(line_freq),
+                "empty_room_record": join_with_star(er_record_paths),
+                "mri_surface": surface,
+                "dataset_name": dataset_name,
+                "site": dataset_info.get("site_name", dataset_name),
+                "event_record": join_with_star(event_record_paths),
+                "event_of_interest": str(event_of_interest),
+                "trans_path": join_with_star(trans_path),
+                "pos_path": join_with_star(pos_path),
+                "annotation_path": join_with_star(annotation_path),
+                "layout_path": layout_path,
+                "demographic_path": demographic_path,
+                "montage_path": montage_path,
+            }
+
+            if not process_all_sessions:
+                subjects[subj] = entry
+                continue
+
+            # One entry per recording. Empty-room and .pos files stay shared;
+            # the job uses the last match, as before.
+            eyes = normalize_eye_condition(eyes_by_subject.get(subj))
+            rn = f"{secrets.randbelow(1_000_000):06d}"
+            n_runs = len(rs_record_paths)
+
+            for run_index, rest_path in enumerate(rs_record_paths):
+                new_subj = f"{subj}_Run{run_index + 1:02d}_{eyes}_{rn}"
+                subjects[new_subj] = {
+                    **entry,
+                    "run_index": run_index,
+                    "eye_condition": eyes,
+                    "rest_record": rest_path + "*",
+                    "event_record": pick_for_run(
+                        event_record_paths, run_index, n_runs, "event", new_subj
+                    ),
+                    "trans_path": pick_for_run(
+                        trans_path, run_index, n_runs, "trans", new_subj
+                    ),
+                    "annotation_path": pick_for_run(
+                        annotation_path, run_index, n_runs, "annotation", new_subj
+                    ),
                 }
-            )
 
     return subjects
+
+
+def normalize_eye_condition(value):
+    """Map a free-text eye condition to a short, file-name-safe code."""
+    if value is None or pd.isna(value):
+        return "eyesNA"
+    key = re.sub(r"[^a-z]", "", str(value).lower())
+    if key in {"", "nan", "na", "none", "nr"}:
+        return "eyesNA"
+    if key in _EYE_CODES:
+        return _EYE_CODES[key]
+    return re.sub(r"[^A-Za-z0-9]", "", str(value)) or "eyesNA"
 
 
 def load_demographic_file(path, index_col=0):
@@ -1511,3 +1838,24 @@ def check_demographic_format(df):
             f"The 'sex' column holds {sorted(unexpected)}; "
             f"only {list(DEMOGRAPHIC_ALLOWED_SEX)} are allowed."
         )
+
+
+# Must match the key built in merge_datasets_with_glob:
+# f"{subj}_Run{run_index + 1:02d}_{eyes}_{rn}"
+_RUN_KEY = re.compile(
+    r"^(?P<participant_id>.+)_Run(?P<run>\d{2,})_(?P<eyes>[A-Za-z0-9]+)_(?P<number>\d{6})$"
+)
+
+
+def parse_run_key(key):
+    """
+    Split a run name into participant ID, run number and eye condition.
+
+    Returns ``(participant_id, run, eyes)`` for names like
+    'sub-01_Run02_EC_482913', and ``(key, None, None)`` for plain subject
+    IDs (used when process_all_sessions is False).
+    """
+    match = _RUN_KEY.match(key)
+    if match is None:
+        return key, None, None
+    return match["participant_id"], int(match["run"]), match["eyes"]

@@ -66,24 +66,9 @@ def test_prepare_nm_data_supports_released_pcntoolkit_defaults():
 
 @pytest.mark.integration
 @pytest.mark.parametrize("strategy", ["mean", "median"])
-def test_prepare_nm_data_imputation_uses_only_training_donors(monkeypatch, strategy):
-    from pcntoolkit import NormData
+def test_prepare_nm_data_imputation_uses_only_training_donors(strategy):
     from sklearn.model_selection import train_test_split
 
-    # Ignore the unsupported legacy outlier keywords so the regression isolates
-    # imputation leakage while retaining the real PCNtoolkit dataset and split.
-    class ReleasedBoundary:
-        @staticmethod
-        def from_dataframe(**kwargs):
-            for key in (
-                "remove_outliers_approach",
-                "remove_outliers_group_by",
-                "iqr_factor",
-            ):
-                kwargs.pop(key, None)
-            return NormData.from_dataframe(**kwargs)
-
-    monkeypatch.setattr(nm, "NormData", ReleasedBoundary)
     train_idx, test_idx = train_test_split(
         np.arange(12), test_size=0.5, random_state=42, stratify=np.zeros(12)
     )
@@ -155,35 +140,19 @@ def test_prepare_nm_data_released_pcntoolkit_filters_outliers(approach):
         (None, None),
     ],
 )
-def test_prepare_nm_data_supports_extended_pcntoolkit_outlier_contract(
+def test_prepare_nm_data_forwards_extended_pcntoolkit_outlier_options(
     monkeypatch, approach, native_approach, groups, native_groups
 ):
     from pcntoolkit import NormData
 
-    # The editable interface has these stricter arguments. Keep the actual
-    # released dataset construction and outlier removal behind that boundary.
+    # Verify the translated options and run the actual PCNtoolkit 1.4 filter.
     class ExtendedBoundary:
         @staticmethod
-        def from_dataframe(
-            *,
-            remove_outliers_approach="z-score",
-            remove_outliers_group_by=None,
-            iqr_factor=1.5,
-            **kwargs,
-        ):
-            if remove_outliers_group_by:
-                missing = [
-                    column
-                    for column in remove_outliers_group_by
-                    if column not in kwargs["dataframe"].columns
-                ]
-                if missing:
-                    raise ValueError(f"Outlier grouping columns not found: {missing}")
-            if remove_outliers_approach not in {"iqr", "z-score"}:
-                raise ValueError("Outlier approach must be 'iqr' or 'z-score'.")
-            assert remove_outliers_group_by == native_groups
-            assert remove_outliers_approach == native_approach
-            assert iqr_factor == 1.5
+        def from_dataframe(**kwargs):
+            assert kwargs["remove_outliers"] is True
+            assert kwargs["remove_outliers_group_by"] == native_groups
+            assert kwargs["remove_outliers_approach"] == native_approach
+            assert kwargs["iqr_factor"] == 1.5
             return NormData.from_dataframe(**kwargs)
 
     monkeypatch.setattr(nm, "NormData", ExtendedBoundary)
@@ -201,7 +170,7 @@ def test_prepare_nm_data_supports_extended_pcntoolkit_outlier_contract(
         frame,
         ["roi"],
         ["age"],
-        ["site"],
+        ["site", "sex"],
         "subject",
         train_split_size=None,
         remove_outliers=True,
@@ -590,32 +559,26 @@ def test_prepare_nm_data_rejects_unknown_missing_value_method(recording_norm_dat
 def test_prepare_nm_data_converts_percentage_split_and_forwards_random_state(
     recording_norm_data,
 ):
+    from sklearn.model_selection import train_test_split
+
+    subjects = np.arange(10)
+    sites = np.repeat(["A", "B"], 5)
     data = pd.DataFrame(
         {
-            "subject": ["s1", "s2"],
-            "age": [10.0, 11.0],
-            "site": ["A", "B"],
-            "roi": [1.0, 2.0],
+            "subject": np.repeat(subjects, 2),
+            "age": np.arange(20) + 10,
+            "site": np.repeat(sites, 2),
+            "roi": np.arange(20, dtype=float),
         }
     )
-
     train, test = nm.prepare_nm_data(
-        data,
-        response_vars=["roi"],
-        covariate_list=["age"],
-        batch_effect_list=["site"],
-        subject_id_col_name="subject",
-        train_split_size=60,
-        random_state=7,
+        data, ["roi"], ["age"], ["site"], "subject", train_split_size=60, random_state=7
     )
-
-    created = recording_norm_data.calls[-1]
-    assert (train, test) == ("train-data", "test-data")
-    assert created.split_call == {
-        "splits": pytest.approx((0.6, 0.4)),
-        "split_names": ["train", "test"],
-        "random_state": 7,
-    }
+    expected = train_test_split(subjects, test_size=0.4, random_state=7, stratify=sites)
+    for result, ids, name in zip((train, test), expected, ("train", "test")):
+        options = result.from_dataframe_kwargs
+        assert options["name"] == name
+        assert sorted(options["dataframe"]["subject"]) == sorted(np.repeat(ids, 2))
 
 
 @pytest.mark.unit
@@ -1135,3 +1098,60 @@ def test_training_can_disable_native_results_when_evaluation_off(
     )
     assert model.kwargs["saveresults"] is False
     assert model.kwargs["evaluate_model"] is False
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("approach", ["iqr", "zscore"])
+@pytest.mark.parametrize("groups", ["site", ["site"], ["site", "sex"]])
+def test_prepare_nm_data_grouped_outliers_differ_from_pooled(approach, groups):
+    # Each site has one outlier; the large site shift hides both when pooled.
+    frame = pd.DataFrame(
+        {
+            "subject": [f"s{i}" for i in range(24)],
+            "age": np.tile(np.arange(20, 32), 2),
+            "site": ["A"] * 12 + ["B"] * 12,
+            "sex": [0] * 24,
+            "roi": np.r_[np.r_[np.arange(11), 100], np.r_[np.arange(11), 100] + 1000],
+        }
+    )
+    outliers = {"s11", "s23"}
+    if isinstance(groups, list) and len(groups) == 2:
+        # Crossed groups require both keys: either key alone pools populations
+        # with different baselines and consequently hides their outliers.
+        second = frame.copy()
+        second["sex"] = 1
+        second["roi"] += 2000
+        frame = pd.concat([frame, second], ignore_index=True)
+        frame["subject"] = [f"s{i}" for i in range(48)]
+        outliers |= {"s35", "s47"}
+    options = dict(
+        train_split_size=None,
+        remove_outliers=True,
+        remove_outliers_approach=approach,
+        iqr_factor=1.5,
+    )
+    grouped = nm.prepare_nm_data(
+        frame,
+        ["roi"],
+        ["age"],
+        ["site", "sex"],
+        "subject",
+        remove_outliers_group_by=groups,
+        **options,
+    )
+    # Some PCNtoolkit versions warn explicitly about intentional pooled removal.
+    import warnings
+
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", message="No grouping.*", category=UserWarning)
+        pooled = nm.prepare_nm_data(
+            frame,
+            ["roi"],
+            ["age"],
+            ["site", "sex"],
+            "subject",
+            remove_outliers_group_by=None,
+            **options,
+        )
+    assert set(grouped.subject_ids.values) == set(frame.subject) - outliers
+    assert set(pooled.subject_ids.values) == set(frame.subject)
