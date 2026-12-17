@@ -41,7 +41,7 @@ MEGaNorm supports processing on high-performance computing (HPC) infrastructure 
 * Integration with MNE-Python, PCNToolkit, and SpecParam
 * EEG and MEG support with BIDS integration
 * A local Python API for cohort feature extraction and normative modeling
-* Sensor-space EEG ERP measurements, QC reports, saved-response plotting, and optional bootstrap uncertainty
+* Sensor-space EEG ERP analysis (early alpha), with measurements, QC reports, saved-response plotting, and optional bootstrap uncertainty
 * High-performance computing workflows for SLURM clusters
 * Reproducible deployment using Docker
 
@@ -153,7 +153,10 @@ The [Getting Started guide](docs/source/getting_started.rst) covers the complete
 workflow, processing several datasets, participant failure reports, and reruns.
 The [configuration guide](docs/source/configuration.rst) explains processing
 settings, JSON files, and updates to older configuration names. See
-[changes in v0.2.2](docs/source/whats_new.rst) before updating an existing analysis.
+[release notes and compatibility changes](docs/source/whats_new.rst) and the
+[changelog](CHANGELOG.md) before updating an existing analysis.
+For the early alpha ERP workflow, see the
+[EEG ERP analysis guide](docs/source/erp_quickstart.rst).
 Existing low-level functions, command-line tools, and SLURM workflows remain
 available.
 

@@ -8,8 +8,9 @@ include tools/sync_metadata.py
 include CHANGELOG.md CONTRIBUTING.md
 include docs/requirements.txt
 graft docs/source
+recursive-include docs/images *.png
 recursive-include tests *.py
 global-exclude *.py[cod]
 
-# ERP tutorial and standalone API guide.
-include notebooks/erp_idp_extraction_tutorial.ipynb
+# Tutorials linked from the README and documentation.
+recursive-include notebooks *.ipynb
