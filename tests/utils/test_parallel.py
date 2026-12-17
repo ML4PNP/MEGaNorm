@@ -15,6 +15,7 @@ from meganorm.utils import parallel
 
 def _subject(rest_record="/data/rest.fif"):
     return {
+        "participant_id": "sub-01",
         "rest_record": rest_record,
         "empty_room_record": None,
         "event_record": "/data/events raw.fif",
@@ -765,7 +766,9 @@ def isolated_feature_driver(monkeypatch, tmp_path):
         return []
 
     monkeypatch.setattr(
-        parallel, "merge_datasets_with_glob", lambda datasets: {"sub-01": _subject()}
+        parallel,
+        "merge_datasets_with_glob",
+        lambda datasets, *, process_all_sessions: {"sub-01": _subject()},
     )
     monkeypatch.setattr(parallel, "submit_jobs", submit)
     monkeypatch.setattr(parallel, "check_jobs_status", check)

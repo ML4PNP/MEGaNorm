@@ -25,6 +25,7 @@ def process_participant(info, *, participant_id, config_path, temp_dir):
         str(temp_dir),
         str(participant_id),
         str(config_path),
+        "--defer_demographics",
     ]
     for key, flag in _FLAGS.items():
         value = info.get(key)
