@@ -107,7 +107,7 @@ for a complete example.
 Settings to check for your recordings
 -------------------------------------
 
-The table shows commonly used settings and their v0.2.2 defaults. Defaults are
+The table shows commonly used settings and their defaults for this release. Defaults are
 a starting point; check them against your recordings and analysis goals.
 
 .. list-table::

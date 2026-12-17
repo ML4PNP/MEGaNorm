@@ -1,6 +1,8 @@
 from setuptools import setup, find_packages
 from pathlib import Path
+import re
 import tomllib
+from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parent
 with (ROOT / "pyproject.toml").open("rb") as f:
@@ -18,11 +20,38 @@ def load_requirements(filename="requirements.txt"):
         return [line.strip() for line in f if line.strip() and not line.startswith("#")]
 
 
+def pypi_readme():
+    """Resolve repository-relative README links for the published description."""
+    repository = metadata["repository"].rstrip("/")
+    release_version = metadata["release"].get("version")
+    revision = f"v{release_version}" if release_version else "main"
+
+    def resolve(match, *, image=False):
+        target = match["target"]
+        if urlsplit(target).scheme or target.startswith(("#", "/")):
+            return match[0]
+        kind = "raw" if image else "tree" if target.endswith("/") else "blob"
+        url = f"{repository}/{kind}/{revision}/{target}"
+        return f"{match['prefix']}{url}{match['suffix']}"
+
+    text = (ROOT / "README.md").read_text(encoding="utf-8")
+    text = re.sub(
+        r"(?P<prefix>!?\[[^\]\n]*\]\()(?P<target>[^\s)]+)(?P<suffix>\))",
+        lambda match: resolve(match, image=match["prefix"].startswith("!")),
+        text,
+    )
+    return re.sub(
+        r"""(?P<prefix>\bsrc=["'])(?P<target>[^"']+)(?P<suffix>["'])""",
+        lambda match: resolve(match, image=True),
+        text,
+    )
+
+
 setup(
     name="meganorm",
     version=version["__version__"],
     description="A Python package for normative modeling on large-scale EEG and MEG data.",
-    long_description=open("README.md", encoding="utf-8").read(),
+    long_description=pypi_readme(),
     long_description_content_type="text/markdown",
     author="Seyed Mostafa Kia, Mohammad Zamanzadeh, Ymke Verduyn",
     license="GNU GPLv3",

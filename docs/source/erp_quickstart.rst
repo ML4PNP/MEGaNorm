@@ -1,8 +1,9 @@
 EEG ERP analysis
 ================
 
-Use the local API to process EEG recordings and collect amplitude and
-latency IDPs in one participant-by-feature table. For a runnable example
+EEG ERP analysis is an early alpha feature in v0.2.3. Use the local API to
+process sensor-space EEG recordings and collect amplitude and latency IDPs
+in one participant-by-feature table. For a runnable example
 without a data download, open the :download:`ERP tutorial <../../notebooks/erp_idp_extraction_tutorial.ipynb>`.
 
 1. Describe your recordings and events

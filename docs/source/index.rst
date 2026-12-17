@@ -64,7 +64,7 @@ MEGaNorm supports:
 * **MEG and EEG processing** using established MNE-Python workflows.
 * **Functional IDP extraction** from electrophysiological recordings.
 * **Spectral characterization** of oscillatory brain activity.
-* **EEG ERP analysis** with configurable component measurements, QC reports,
+* **EEG ERP analysis (early alpha)** with configurable component measurements, QC reports,
   saved-response plotting, and optional bootstrap uncertainty.
 * **Normative modeling** using PCNToolkit.
 * **Individual deviation mapping** relative to normative reference models.
