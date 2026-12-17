@@ -183,6 +183,11 @@ def main_argparser(args=None):
         "need not be named 'participants_bids.tsv' nor live inside the dataset "
         "directory. Used for template-MRI age matching.",
     )
+    parser.add_argument(
+        "--defer_demographics",
+        action="store_true",
+        help="Leave demographics to the pipeline join, retaining the file for MRI matching.",
+    )
     return parser.parse_args(args)
 
 
@@ -616,7 +621,11 @@ def main(args):
             features["number_of_epochs"] = n_kept
 
     # Attach this participant's demographics from this run's own file.
-    if args.demographic_path and os.path.exists(args.demographic_path):
+    if (
+        not args.defer_demographics
+        and args.demographic_path
+        and os.path.exists(args.demographic_path)
+    ):
         demo = load_demographic_file(args.demographic_path)
         if participant_id in demo.index:
             demo_row = demo.loc[[participant_id]].copy()

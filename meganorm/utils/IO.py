@@ -978,12 +978,12 @@ def merge_fidp_demo(
     if drop_columns:
         demographic_df.drop(columns=drop_columns, errors="ignore", inplace=True)
 
-    feature_path = os.path.join(featres_dir, "all_features.csv")
+    feature_path = os.path.join(features_dir, "all_features.csv")
     if not os.path.exists(feature_path):
         raise FileNotFoundError(
             f"The file 'all_features.csv' is missing in the directory: {features_dir}."
         )
-    features_df = pd.read_csv(feature_path, index_col=0, dtype={0: str})
+    features_df = pd.read_csv(feature_path, index_col=0, dtype={0: str, "participant_id": str})
     features_df.index = features_df.index.astype(str)
 
     if "participant_id" in features_df.columns:
@@ -999,7 +999,7 @@ def merge_fidp_demo(
         data = data[demo_cols + list(features_df.columns)]
     else:
         # Merge demographic and features
-        data = demographic_df.join(featurues_df, how="inner")
+        data = demographic_df.join(features_df, how="inner")
 
     data.index.name = None
 

@@ -1088,3 +1088,17 @@ def test_find_failed_meg_subjects_reads_error_logs_case_insensitively(tmp_path):
     result = find_failed_meg_subjects(tmp_path)
 
     assert result == {"sub-01"}
+
+
+@pytest.mark.unit
+def test_merge_fidp_demo_reuses_demographics_for_runs_with_leading_zero_id(tmp_path):
+    demo = tmp_path / "participants.tsv"
+    demo.write_text("participant_id\tage\tsex\n001\t30\tFemale\n")
+    (tmp_path / "all_features.csv").write_text(
+        "recording,participant_id,alpha_power\nrun1,001,1.5\nrun2,001,2.0\n"
+    )
+    result = merge_fidp_demo([demo], tmp_path, ["A"])
+    assert result.index.tolist() == ["run1", "run2"]
+    assert result["participant_id"].tolist() == ["001", "001"]
+    assert result["age"].tolist() == [30, 30]
+    assert result["site"].tolist() == ["A", "A"]

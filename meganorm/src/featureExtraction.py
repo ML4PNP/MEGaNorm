@@ -34,7 +34,7 @@ def abs_canonical_power(
     Returns
     -------
     float
-        Log-transformed absolute power in the specified frequency band.
+        Log-transformed absolute power, floored at EPS before taking the log.
 
     Notes
     -------
@@ -290,8 +290,8 @@ def band_power_ratio(psd, freqs, fmin_num, fmax_num, fmin_den, fmax_den):
     Returns
     -------
     float
-        Natural logarithm of power_numerator / power_denominator, or np.nan
-        if either band's integrated power is non-positive.
+        Natural log of the ratio after flooring each band power at EPS.
+        Non-finite band powers return np.nan.
     """
     idx_num = np.logical_and(freqs >= fmin_num, freqs <= fmax_num)
     idx_den = np.logical_and(freqs >= fmin_den, freqs <= fmax_den)

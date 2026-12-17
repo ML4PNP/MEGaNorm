@@ -526,6 +526,7 @@ def collect_results(
     file_name="features",
     clean=True,
     append=True,
+    include_dataset_metadata=True,
 ):
     """
     Collect per-subject result files and merge them into a single CSV.
@@ -552,6 +553,8 @@ def collect_results(
     append : bool, optional
         Merge into an existing output file instead of overwriting it.
         Default True.
+    include_dataset_metadata : bool, optional
+        Add dataset and site labels unless the caller joins metadata separately.
     """
     if not os.path.isdir(target_dir):
         os.makedirs(target_dir)
@@ -561,7 +564,7 @@ def collect_results(
     def read_features(path):
         # Read the identifier as a column first: pandas can infer a numeric
         # index from an unnamed CSV column even when dtype={0: str} is given.
-        df = pd.read_csv(path, dtype={0: str, "subject": str})
+        df = pd.read_csv(path, dtype={0: str, "subject": str, "participant_id": str})
         index_name = df.columns[0]
         df = df.set_index(index_name)
         if index_name.startswith("Unnamed:"):
@@ -576,8 +579,9 @@ def collect_results(
             continue
         # tag each row with its subject so we can dedup on rerun
         df["subject"] = subject
-        df["dataset_name"] = subjects[subject].get("dataset_name")
-        df["site"] = subjects[subject].get("site")
+        if include_dataset_metadata:
+            df["dataset_name"] = subjects[subject].get("dataset_name")
+            df["site"] = subjects[subject].get("site")
         new_features.append(df)
 
     if not new_features:

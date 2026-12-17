@@ -12,7 +12,6 @@ import json
 import sys
 import os
 import re
-import inspect
 from sklearn.model_selection import train_test_split
 
 
@@ -258,7 +257,6 @@ def prepare_nm_data(
     batch_effect_list,
     subject_id_col_name,
     impute_by_column_name="age",
-    impute_group_by=None,
     which_cohorts=None,
     subject_removal_nan_thr=0.2,
     including_ROIs=None,
@@ -267,11 +265,13 @@ def prepare_nm_data(
     missing_value_handling_method=None,
     customized_con_var_imputation_window=None,
     remove_outliers=False,
+    remove_outliers_approach="iqr",
     remove_outliers_group_by="site",
     iqr_factor=3,
     train_split_size=0.5,
     which_subjects=None,
     random_state=42,
+    impute_group_by=None,
 ):
     """
     Filter, clean, and package a dataframe into PCNtoolkit NormData.
@@ -282,7 +282,7 @@ def prepare_nm_data(
     2. Remove rows with missing covariates/batch effects; filter by cohort.
     3. Keep/drop ROI columns; filter by subject.
     4. Split into train/test by subject (optional).
-    5. Remove response outliers with the IQR rule (optional).
+    5. Remove response outliers with IQR or z-score bounds (optional).
     6. Impute remaining missing values (optional).
     7. Package as NormData.
 
@@ -323,10 +323,11 @@ def prepare_nm_data(
     customized_con_var_imputation_window : dict or None, optional
         Extra imputation window width per site.
     remove_outliers : bool, optional
-        Remove subjects with any response outside the IQR bounds.
-        Default False.
+        Remove rows with any response outside the selected bounds.
+    remove_outliers_approach : {"iqr", "zscore"}, optional
+        Use IQR bounds (default) or three standard deviations.
     remove_outliers_group_by : str, list of str, or None, optional
-        Grouping for the IQR bounds. Default "site".
+        Grouping for outlier bounds. Default "site".
     iqr_factor : float, optional
         Bounds are Q1 - iqr_factor*IQR and Q3 + iqr_factor*IQR. Default 3.
     train_split_size : float or None, optional
@@ -400,7 +401,7 @@ def prepare_nm_data(
             frame,
             reference,
             response_vars,
-            approach="iqr",
+            approach=remove_outliers_approach,
             group_by=remove_outliers_group_by,
             iqr_factor=iqr_factor,
         )
@@ -417,6 +418,23 @@ def prepare_nm_data(
             reference_df=donors,
         )
 
+    # Delegate only when there is no split or imputation to protect from leakage.
+    native_options = {}
+    if remove_outliers and not train_split_size and not imputing:
+        native_options = dict(
+            remove_outliers_approach=(
+                "z-score"
+                if remove_outliers_approach == "zscore"
+                else remove_outliers_approach
+            ),
+            remove_outliers_group_by=(
+                [remove_outliers_group_by]
+                if isinstance(remove_outliers_group_by, str)
+                else remove_outliers_group_by
+            ),
+            iqr_factor=iqr_factor,
+        )
+
     def to_normdata(frame, name):
         return NormData.from_dataframe(
             name=name,
@@ -426,7 +444,8 @@ def prepare_nm_data(
             response_vars=response_vars,
             subject_ids=subject_id_col_name,
             remove_Nan=not imputing,  # without imputation, NaN rows are dropped
-            remove_outliers=False,    # already done above, before imputation
+            remove_outliers=bool(native_options),
+            **native_options,
         )
 
     if train_split_size:
@@ -438,7 +457,7 @@ def prepare_nm_data(
         train_df, test_df = df, None
 
     # 5. Remove outliers (bounds from the training set only) 
-    if remove_outliers:
+    if remove_outliers and not native_options:
         reference = train_df.copy()
         train_df = drop_outliers(train_df, reference)
         if test_df is not None:
